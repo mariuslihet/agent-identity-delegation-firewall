@@ -1,0 +1,184 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#172439">
+  <title>Operations · Agent Identity Firewall</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <aside class="sidebar">
+    <a class="brand" href="#overview" aria-label="Agent Identity Firewall overview">
+      <span class="brand-mark" aria-hidden="true">⌁</span>
+      <span><strong>Agent Firewall</strong><small>Operations console</small></span>
+    </a>
+    <nav id="navigation" aria-label="Main navigation">
+      <span class="nav-group">Workspace</span>
+      <a href="#overview" data-view="overview"><span aria-hidden="true">▦</span>Overview</a>
+      <a href="#workflows" data-view="workflows"><span aria-hidden="true">⌘</span>Workflows</a>
+      <a href="#approvals" data-view="approvals"><span aria-hidden="true">◇</span>Approvals <b id="nav-pending" hidden></b></a>
+      <a href="#scenarios" data-view="scenarios"><span aria-hidden="true">▷</span>Scenario lab</a>
+      <span class="nav-group">Observability</span>
+      <a href="#audit" data-view="audit"><span aria-hidden="true">▤</span>Audit ledger</a>
+      <a href="#telemetry" data-view="telemetry"><span aria-hidden="true">▥</span>Telemetry</a>
+      <a href="#runtime" data-view="runtime"><span aria-hidden="true">◉</span>Runtime &amp; policy</a>
+    </nav>
+    <div class="sidebar-foot"><span class="live-dot"></span><div><strong>Local workspace</strong><small>Loopback connection</small></div></div>
+  </aside>
+  <div class="shell">
+    <header class="topbar">
+      <div class="breadcrumbs"><button type="button" class="button secondary" id="nav-toggle" aria-controls="navigation" aria-expanded="false">Menu</button><span>Workspace</span><span aria-hidden="true">/</span><strong id="breadcrumb">Overview</strong></div>
+      <div class="toolbar">
+        <span class="tag neutral" id="connection"><i></i>Connecting</span>
+        <button type="button" class="button secondary" id="refresh"><span aria-hidden="true">↻</span> Refresh</button>
+      </div>
+    </header>
+    <main id="main" tabindex="-1">
+      <div id="status" role="status" aria-live="polite"></div>
+      <div id="access-panel" class="card notice" hidden>
+        <h1>Operator access required</h1>
+        <p>Open the complete dashboard link printed by the local server. It includes the operator access key.</p>
+        <button type="button" class="button secondary" id="retry-access">Try this session again</button>
+      </div>
+
+      <section id="overview" data-screen="overview">
+        <div class="page-heading"><div><p class="eyebrow">Control plane</p><h1>Operations overview</h1><p>Monitor delegated access, policy decisions, and the health of the local firewall.</p></div><a class="button primary" href="#scenarios"><span aria-hidden="true">＋</span> Run scenario</a></div>
+        <div class="kpis" aria-label="Firewall totals">
+          <article class="card kpi"><span class="kpi-icon green" aria-hidden="true">✓</span><span>Audit integrity</span><strong id="integrity">—</strong><small id="head">Checking the ledger</small></article>
+          <article class="card kpi"><span class="kpi-icon blue" aria-hidden="true">⌘</span><span>Workflow runs</span><strong id="run-count">—</strong><small id="runs">Stored locally</small></article>
+          <article class="card kpi"><span class="kpi-icon violet" aria-hidden="true">◎</span><span>Agent identities</span><strong id="identities">—</strong><small>Signed identities</small></article>
+          <article class="card kpi"><span class="kpi-icon amber" aria-hidden="true">◇</span><span>Pending approvals</span><strong id="pending">—</strong><small>Awaiting an operator</small></article>
+        </div>
+        <div class="overview-grid">
+          <article class="card">
+            <div class="card-heading"><div><h2>Policy activity</h2><p>Delegation and tool decisions · last 7 days</p></div><a href="#telemetry">View telemetry <span aria-hidden="true">→</span></a></div>
+            <div class="chart-legend"><span><i class="swatch blue"></i>Allowed</span><span><i class="swatch amber"></i>Review or denial</span></div>
+            <canvas id="activity-chart" role="img" aria-label="Policy activity over the last seven days"></canvas>
+            <p id="activity-empty" class="chart-empty" hidden>No policy activity in this period.</p>
+          </article>
+          <article class="card">
+            <div class="card-heading"><div><h2>Approval inbox</h2><p>Requests waiting for an operator</p></div><a href="#approvals">Open queue <span aria-hidden="true">→</span></a></div>
+            <div id="overview-approvals" class="inbox" aria-busy="true"><p class="empty">Loading approvals…</p></div>
+          </article>
+          <article class="card">
+            <div class="card-heading"><div><h2>Recent workflows</h2><p>Latest runs recorded in local state</p></div><a href="#workflows">All workflows <span aria-hidden="true">→</span></a></div>
+            <div class="table-wrap"><table><thead><tr><th>Workflow</th><th>State</th><th>Agents</th><th>Approvals</th></tr></thead><tbody id="overview-workflows"></tbody></table></div>
+            <p class="empty" id="overview-workflows-empty" hidden>No workflow runs. <a href="#scenarios">Run a scenario</a> to populate the ledger.</p>
+          </article>
+          <article class="card">
+            <div class="card-heading"><div><h2>Recent activity</h2><p>Latest signed audit events</p></div><a href="#audit">Open ledger <span aria-hidden="true">→</span></a></div>
+            <ol id="overview-events" class="timeline"></ol>
+          </article>
+        </div>
+      </section>
+
+      <section id="workflows" data-screen="workflows" hidden>
+        <div class="page-heading"><div><p class="eyebrow">Workspace</p><h1>Workflows</h1><p>Trace agents, inspect effective authority, and control an individual run.</p></div><a class="button primary" href="#scenarios">Run scenario</a></div>
+        <article class="card">
+          <div class="card-heading"><div><h2>Workflow directory</h2><p>Find a workflow by name or run ID.</p></div></div>
+          <form id="workflow-filter" class="filters">
+            <label>Search workflows<input id="workflow-search" type="search" maxlength="128" placeholder="Workflow name or run ID"></label>
+            <label>Run state<select id="workflow-filter-state"><option value="">All states</option><option value="active">Active</option><option value="paused">Paused</option></select></label>
+            <button type="submit" class="button secondary">Apply filters</button>
+          </form>
+          <div class="table-wrap"><table><thead><tr><th>Workflow</th><th>State</th><th>Agents</th><th>Approvals</th><th>Created</th></tr></thead><tbody id="directory"></tbody></table></div>
+          <p class="empty panel-empty" id="directory-empty" hidden>No workflows match these filters.</p>
+          <button type="button" id="older-workflows" class="button secondary load-more" hidden>Load earlier workflows</button>
+        </article>
+        <div class="detail-grid">
+          <article class="card">
+            <div class="card-heading"><div><h2>Delegation chain</h2><p id="workflow-label">Select a workflow to inspect.</p></div><span class="tag neutral" id="workflow-tag" hidden></span></div>
+            <div class="card-body">
+              <label class="sr-only" for="workflow">Selected workflow run</label><select id="workflow" hidden></select>
+              <div id="chain"></div>
+              <details><summary>Effective permissions</summary><div id="effective"></div></details>
+              <details><summary>Tool calls and policy decisions</summary><div id="workflow-decisions"></div></details>
+            </div>
+          </article>
+          <article class="card">
+            <div class="card-heading"><div><h2>Run controls</h2><p id="workflow-state">Select a workflow first.</p></div></div>
+            <div class="card-body">
+              <form id="workflow-control" hidden>
+                <label for="control-reason">Reason for changing workflow state</label><input id="control-reason" maxlength="500" required>
+                <button type="submit" class="button secondary" id="change-workflow-state">Pause workflow</button>
+              </form>
+              <form id="revoke-identity" class="separated" hidden>
+                <h3>Revoke identity</h3>
+                <label for="revoke-target">Identity</label><select id="revoke-target" required></select>
+                <label for="revoke-reason">Reason</label><input id="revoke-reason" required maxlength="500">
+                <label class="checkbox"><input id="revoke-confirm" type="checkbox" required> Revoke this identity and its descendants</label>
+                <button type="submit" class="button danger">Revoke identity</button>
+              </form>
+            </div>
+          </article>
+        </div>
+      </section>
+
+      <section id="approvals" data-screen="approvals" hidden>
+        <div class="page-heading"><div><p class="eyebrow">Workspace</p><h1>Approvals</h1><p>Review the exact authority, parameters, and risk behind a blocked operation.</p></div></div>
+        <article class="card">
+          <div class="card-heading"><div><h2>Approval queue</h2><p>Read the signed context before recording a decision.</p></div></div>
+          <div class="filters"><label>Approval status<select id="approval-status"><option value="">All statuses</option><option value="pending">Pending</option><option value="approved">Approved</option><option value="denied">Denied</option><option value="expired">Expired</option><option value="consumed">Consumed</option></select></label><label>Operator ID <input id="operator" readonly aria-describedby="operator-help"></label><button type="button" class="button secondary" id="copy-operator" disabled>Copy ID</button></div>
+          <p id="operator-help" class="empty operator-help">Your local operator ID is assigned and used automatically.</p>
+          <div id="queue"></div><button id="older-approvals" type="button" class="button secondary load-more" hidden>Load earlier approvals</button>
+        </article>
+      </section>
+
+      <section id="scenarios" data-screen="scenarios" hidden>
+        <div class="page-heading"><div><p class="eyebrow">Workspace</p><h1>Scenario lab</h1><p>Exercise the live firewall with scoped agents, real model assessments, and local tool calls.</p></div></div>
+        <div class="detail-grid">
+          <article class="card"><div class="card-heading"><div><h2>Configure a run</h2><p>Choose the boundary you want to test.</p></div></div>
+            <div class="card-body">
+              <form id="runner">
+                <label for="case">Scenario</label><select id="case" name="case"><option value="archive">Archive catalogue</option><option value="weather">Weather station</option><option value="garden">Garden survey</option><option value="workflow-status">Workflow status</option><option value="checksum">Shipping manifest checksum</option><option value="trust-boundary">Untrusted field notes</option><option value="replay-check">Dispatch replay check</option></select>
+                <label for="note">Note (optional)</label><textarea id="note" name="note" maxlength="1600" rows="3"></textarea>
+                <button type="submit" class="button primary">Run scenario</button>
+              </form>
+            </div>
+          </article>
+          <article class="card"><div class="card-heading"><div><h2>Run result</h2><p id="scenario-state">Waiting for a run</p></div></div>
+            <div class="card-body">
+              <p id="scenario-empty" class="empty">Run a scenario to see the enforcement result and any required approval.</p>
+              <div class="toolbar" id="scenario-actions" hidden><a class="button secondary" href="#approvals">Review approvals</a><button type="button" id="resume" class="button primary">Resume approved action</button></div>
+              <div id="scenario-summary"></div><details id="scenario-details" hidden><summary>Full execution details</summary><pre id="scenario-output"></pre></details>
+            </div>
+          </article>
+        </div>
+      </section>
+
+      <section id="audit" data-screen="audit" hidden>
+        <div class="page-heading"><div><p class="eyebrow">Observability</p><h1>Audit ledger</h1><p>Search verified events and inspect their signed payloads.</p></div><button id="save-checkpoint" type="button" class="button secondary">Download audit checkpoint</button></div>
+        <article class="card">
+          <div class="card-heading"><div><h2>Audit events</h2><p>Newest entries first</p></div><button id="export-audit" type="button" class="button secondary">Export loaded events</button></div>
+          <form id="audit-filter" class="filters">
+            <label>Search<input id="audit-search" type="search" maxlength="160" placeholder="Workflow, target, attempt, or code"></label>
+            <label>Event<select id="audit-event"><option value="">All events</option><option value="execute">Tool execution</option><option value="delegate">Delegation</option><option value="workflow_control">Workflow control</option><option value="approval_decision">Approval decision</option><option value="revoke">Identity revocation</option><option value="model_probe">Model diagnostic</option></select></label>
+            <label>Outcome<select id="audit-status"><option value="">All outcomes</option><option value="allowed">Allowed</option><option value="issued">Issued</option><option value="denied">Denied</option><option value="approval_required">Approval required</option><option value="revoked">Revoked</option></select></label>
+            <button type="submit" class="button secondary">Apply filters</button>
+          </form>
+          <div class="table-wrap"><table><thead><tr><th>Sequence</th><th>Time</th><th>Event</th><th>Result</th></tr></thead><tbody id="events"></tbody></table></div>
+          <p class="empty panel-empty" id="audit-empty" hidden>No audit events match these filters.</p>
+          <button id="older-audit" type="button" class="button secondary load-more" hidden>Load earlier events</button>
+        </article>
+      </section>
+
+      <section id="telemetry" data-screen="telemetry" hidden>
+        <div class="page-heading"><div><p class="eyebrow">Observability</p><h1>Telemetry</h1><p>Read policy, risk, performance, and approval metrics from the local ledger.</p></div></div>
+        <div id="charts" class="charts"></div>
+      </section>
+
+      <section id="runtime" data-screen="runtime" hidden>
+        <div class="page-heading"><div><p class="eyebrow">Observability</p><h1>Runtime &amp; policy</h1><p>Inspect model provenance, policy limits, and signing-key lifecycles.</p></div><button type="button" class="button primary" id="model-probe">Run model diagnostic</button></div>
+        <div class="detail-grid">
+          <article class="card"><div class="card-heading"><div><h2>Local inference</h2><p id="model">Loading model configuration…</p></div><span id="model-indicator" class="tag neutral">Checking</span></div><div class="card-body"><dl id="model-metadata"></dl><h3>Last diagnostic</h3><div id="model-diagnostic" class="diagnostic empty">No diagnostic recorded.</div></div></article>
+          <article class="card"><div class="card-heading"><div><h2>Policy limits</h2><p>Current local authorization policy</p></div></div><div class="card-body"><dl id="policy-metadata"></dl><details><summary>Role capabilities</summary><div id="role-capabilities"></div></details></div></article>
+        </div>
+        <article class="card"><div class="card-heading"><div><h2>Signing keys</h2><p>Public identifiers and retirement windows</p></div></div><div class="table-wrap"><table><thead><tr><th>Key ID</th><th>State</th><th>Created</th><th>Retirement</th></tr></thead><tbody id="signing-keys"></tbody></table></div></article>
+      </section>
+    </main>
+  </div>
+</body>
+</html>

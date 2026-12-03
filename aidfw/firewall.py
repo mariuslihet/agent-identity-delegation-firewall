@@ -1,0 +1,623 @@
+import hashlib
+import json
+import os
+import stat
+import time
+from pathlib import Path
+
+from .inspection import workflow_control
+from .policy import (
+    CAPABILITY_LABELS, LOCAL_ENDPOINT, MAX_BODY, MAX_FILE, TIERS, VERBS, Refusal, Scope, canonical, describe, digest, downgrade,
+    identifier, impact, labels, max_tier, positive_int, resource, scope_diff, scopes,
+)
+from .state import State, new_id, now_ms
+
+
+DEFAULT_POLICY = {
+    "max_depth": 4, "max_ttl_ms": 600000, "approval_ttl_ms": 120000, "max_workflow_actions": 4,
+    "max_workflow_capabilities": 256, "max_run_identities": 128,
+    "blocked_combinations": [["sensitive_read", "delete"], ["sensitive_read", "execute"]],
+    "roles": {
+        "operator": [
+            {"resource": "record:workspace", "action": action, "subtree": True}
+            for action in ("read", "write", "delete")
+        ] + [
+            {"resource": "file:workspace", "action": "read", "subtree": True},
+            {"resource": "tool:sha256", "action": "execute"},
+            {"resource": LOCAL_ENDPOINT, "action": "read"},
+        ],
+        "coordinator": [
+            {"resource": "record:workspace", "action": action, "subtree": True}
+            for action in ("read", "write", "delete")
+        ] + [{"resource": LOCAL_ENDPOINT, "action": "read"}],
+        "worker": [
+            {"resource": "record:workspace", "action": action, "subtree": True}
+            for action in ("read", "write")
+        ] + [{"resource": "file:workspace", "action": "read", "subtree": True},
+             {"resource": LOCAL_ENDPOINT, "action": "read"}],
+    },
+}
+
+
+class Firewall:
+    def __init__(self, directory, policy=None, model=None):
+        config = policy if policy is not None else DEFAULT_POLICY
+        self.max_depth = positive_int(config["max_depth"], "delegation depth", 16)
+        self.max_ttl = positive_int(config["max_ttl_ms"], "identity TTL", 3600000)
+        self.approval_ttl = positive_int(config["approval_ttl_ms"], "approval TTL", 1800000)
+        self.max_actions = positive_int(config["max_workflow_actions"], "distinct workflow actions", 4)
+        self.max_capabilities = positive_int(config.get("max_workflow_capabilities", 256), "workflow capabilities", 4096)
+        self.max_run_identities = positive_int(config.get("max_run_identities", 128), "workflow identities", 1024)
+        pairs = config.get("blocked_combinations", DEFAULT_POLICY["blocked_combinations"])
+        if not isinstance(pairs, list) or len(pairs) > 32 or any(
+            not isinstance(pair, list) or len(pair) < 2 or any(
+                not isinstance(tag, str) or tag not in CAPABILITY_LABELS for tag in pair
+            ) or len(set(pair)) != len(pair) for pair in pairs
+        ):
+            raise ValueError("blocked_combinations must contain distinct registered capability labels.")
+        self.blocked = [set(pair) for pair in pairs]
+        self.roles = {identifier(name, "role"): scopes(grant) for name, grant in config["roles"].items()}
+        self.policy_id = digest(config)
+        self.state = State(directory)
+        self.model = model
+
+    def record(self, db, operation, attempt, result):
+        data = {"attempt": attempt, "policy": self.policy_id, **result}
+        self.state.append(db, operation, data)
+
+    def operate(self, operation, callback, context=None):
+        attempt = new_id()
+        try:
+            with self.state.transaction() as db:
+                try:
+                    result = callback(db, attempt) if operation in {"execute", "delegate"} else callback(db)
+                except Refusal as error:
+                    result = error.payload
+                # Tool responses can contain local file or record contents. Audit only their digest.
+                audit = {name: value for name, value in result.items() if name not in {"token", "output"}}
+                if "output" in result:
+                    audit["output_sha256"] = digest(result["output"])
+                self.record(db, operation, attempt, {**(context or {}), **audit})
+            return {"attempt": attempt, **result}
+        except Refusal as error:
+            return {"attempt": attempt, **error.payload}
+
+    def role_check(self, role, requested):
+        allowed = self.roles.get(role, [])
+        if not all(any(parent.allows(item) for parent in allowed) for item in requested):
+            raise Refusal("AUTHORITY_DRIFT", "A scope exceeds the declared role profile.", "Request scopes within the role profile.",
+                          role=role, requested=describe(requested), role_scopes=describe(allowed))
+
+    def context(self, raw):
+        if not isinstance(raw, dict):
+            raise Refusal("INVALID_CONTEXT", "The binding must be an object.", "Supply agent, instance, workflow, and run.")
+        return {key: identifier(raw.get(key), key) for key in ("agent", "instance", "workflow", "run")}
+
+    def request_context(self, binding, nonce, target=None, verb=None):
+        try:
+            owner = self.context(binding)
+        except Refusal:
+            owner = None
+        nonce_hash = digest(nonce) if isinstance(nonce, str) and len(nonce) <= 64 else None
+        try:
+            target = resource(target) if target is not None else None
+        except Refusal:
+            target = None
+        return {"request": {"binding": owner, "nonce_sha256": nonce_hash, "target": target,
+                            "action": verb if isinstance(verb, str) and verb in VERBS else None}}
+
+    def issue(self, db, binding, role, grant, ttl, parent=None, untrusted=False, delegation_risk=None):
+        now = now_ms()
+        active = db.execute("SELECT id FROM signing_keys WHERE retire_at IS NULL").fetchone()[0]
+        lifetime = min(ttl, parent["exp"] - now) if parent else ttl
+        if lifetime <= 0:
+            raise Refusal("TOKEN_EXPIRED", "The parent expired before issuance.", "Mint a valid parent.")
+        claims = {
+            "id": new_id(), "session_id": new_id(), "parent": parent["id"] if parent else None,
+            "depth": parent["depth"] + 1 if parent else 0, "key": active,
+            "iat": now, "exp": now + lifetime, "ttl_ms": lifetime, "requested_ttl_ms": ttl, "clock_skew_ms": 0,
+            "role": role, "untrusted": untrusted, "scopes": describe(grant), **binding,
+        }
+        if delegation_risk is not None:
+            claims["delegation_risk"] = delegation_risk
+        if parent is None:
+            if db.execute("SELECT 1 FROM workflow WHERE id=? AND run=?", (binding["workflow"], binding["run"])).fetchone():
+                raise Refusal("RUN_EXISTS", "This workflow run already has an identity root.", "Start a distinct run.")
+            db.execute("INSERT INTO workflow VALUES (?,?,?)", (binding["workflow"], binding["run"], claims["id"]))
+        db.execute("INSERT INTO identities VALUES (?,?,?,?,?,?,NULL)", (
+            claims["id"], claims["parent"], claims["workflow"], claims["run"], claims["agent"], canonical(claims),
+        ))
+        return {"status": "issued", "identity": claims, "token": self.state.encode(db, claims)}
+
+    def mint(self, binding, role, grant, ttl_ms):
+        def action(db):
+            context, requested = self.context(binding), scopes(grant)
+            selected = identifier(role, "role")
+            self.role_check(selected, requested)
+            ttl = positive_int(ttl_ms, "TTL", self.max_ttl)
+            self.accumulate(db, context, requested, persist=False)
+            result = self.issue(db, context, selected, requested, ttl)
+            self.accumulate(db, context, requested)
+            return result
+        return self.operate("mint", action)
+
+    def validate_lineage(self, db, claims, timestamp):
+        control = workflow_control(db, claims["workflow"], claims["run"])
+        if control["state"] == "paused":
+            raise Refusal("WORKFLOW_PAUSED", "An operator paused this workflow.", "Ask the operator to resume the workflow.",
+                          workflow=claims["workflow"], run=claims["run"], paused_at=control["at"])
+        current, chain, untrusted, visited = claims, [], False, set()
+        while current:
+            if current["id"] in visited or len(visited) > 16:
+                raise Refusal("CHAIN_INVALID", "There is a cycle or excessive depth in the stored identity lineage.",
+                              "Restore verified state.")
+            if current["workflow"] != claims["workflow"] or current["run"] != claims["run"]:
+                raise Refusal("CHAIN_INVALID", "An ancestor belongs to another workflow run.", "Restore verified state.")
+            visited.add(current["id"])
+            row = db.execute("SELECT revoked,claims FROM identities WHERE id=?", (current["id"],)).fetchone()
+            signed = db.execute(
+                "SELECT json_extract(entry,'$.data.identity') FROM audit "
+                "WHERE json_extract(entry,'$.data.identity.id')=? AND json_extract(entry,'$.event') IN ('mint','delegate')",
+                (current["id"],),
+            ).fetchone()
+            if row is None or signed is None or json.loads(signed[0]) != current or row["claims"] != canonical(current):
+                raise Refusal("IDENTITY_INTEGRITY", "The identity does not match signed issuance evidence.", "Restore verified state.")
+            revoked = db.execute(
+                "SELECT entry FROM audit WHERE json_extract(entry,'$.event')='revoke' "
+                "AND json_extract(entry,'$.data.identity_id')=? AND json_extract(entry,'$.data.status')='revoked'",
+                (current["id"],),
+            ).fetchone()
+            if row["revoked"] is not None or revoked is not None:
+                proof = json.loads(revoked["entry"]) if revoked else {}
+                raise Refusal("TOKEN_REVOKED", "An identity in this lineage was revoked.", "Start a new workflow run.",
+                              revoked_id=current["id"], revoked_at=proof.get("data", {}).get("revoked_at", row["revoked"] or proof.get("at")))
+            key = db.execute("SELECT retire_at FROM signing_keys WHERE id=?", (current["key"],)).fetchone()
+            retirement = db.execute(
+                "SELECT json_extract(entry,'$.data.retire_at') FROM audit "
+                "WHERE json_extract(entry,'$.event')='rotate' AND json_extract(entry,'$.data.retired_key')=?",
+                (current["key"],),
+            ).fetchone()
+            if retirement is not None and (key is None or retirement[0] != key[0]):
+                raise Refusal("KEY_INTEGRITY", "The key rotation registry differs from signed history.", "Restore verified state.")
+            if key is None or (key[0] is not None and timestamp >= key[0]):
+                raise Refusal("KEY_RETIRED", "A signing key in this lineage has retired.", "Mint a new root with the active key.")
+            if not current["iat"] <= timestamp < current["exp"]:
+                raise Refusal("TOKEN_EXPIRED" if timestamp >= current["exp"] else "TOKEN_NOT_YET_VALID",
+                              "The token is outside its validity interval.", "Mint a current identity.",
+                              evaluated_at=timestamp, expires_at=current["exp"], issued_at=current["iat"],
+                              ttl_ms=current["ttl_ms"], clock_skew_ms=0)
+            self.role_check(current["role"], scopes(current["scopes"]))
+            untrusted |= current["untrusted"] or db.execute(
+                "SELECT 1 FROM metadata WHERE name=? UNION ALL "
+                "SELECT 1 FROM audit WHERE json_extract(entry,'$.event')='provenance_marked' "
+                "AND json_extract(entry,'$.data.identity_id')=? LIMIT 1",
+                ("untrusted:" + current["id"], current["id"]),
+            ).fetchone() is not None
+            chain.append(current)
+            ancestor = db.execute("SELECT claims FROM identities WHERE id=?", (current["parent"],)).fetchone()
+            current = json.loads(ancestor["claims"]) if ancestor else None
+        if len(chain) != claims["depth"] + 1:
+            raise Refusal("CHAIN_INVALID", "The delegation lineage is incomplete.", "Restore verified state.")
+        chain.reverse()
+        if any(node["depth"] != depth or (depth and node["exp"] > chain[depth - 1]["exp"])
+               for depth, node in enumerate(chain)):
+            raise Refusal("CHAIN_INVALID", "Stored depth or lifetime exceeds the signed lineage.", "Restore verified state.")
+        return chain, untrusted
+
+    def authenticate(self, db, token, binding, nonce, untrusted):
+        now = now_ms()
+        claims = self.state.decode(db, token, now)
+        if self.context(binding) != self.context(claims):
+            raise Refusal("BINDING_MISMATCH", "Request binding differs from the signed identity.", "Use the issuing instance, workflow and run.")
+        if "session_id" in binding and binding["session_id"] != claims.get("session_id"):
+            raise Refusal("SESSION_MISMATCH", "The session differs from the signed identity.", "Use the session assigned to this identity.")
+        identifier(nonce, "nonce")
+        if type(untrusted) is not bool:
+            raise Refusal("INVALID_PROVENANCE", "Provenance must be a boolean.", "Mark whether untrusted content entered the context.")
+        chain, tainted = self.validate_lineage(db, claims, now)
+        fingerprint = digest(nonce)
+        if db.execute(
+            "SELECT 1 FROM audit WHERE json_extract(entry,'$.event')='nonce_registered' "
+            "AND json_extract(entry,'$.data.identity_id')=? AND json_extract(entry,'$.data.nonce_sha256')=?",
+            (claims["id"], fingerprint),
+        ).fetchone() or not db.execute("INSERT OR IGNORE INTO nonces VALUES (?,?,?)", (claims["id"], nonce, now)).rowcount:
+            raise Refusal("REPLAY", "This token already used the request nonce.", "Create a fresh request nonce.", identity_id=claims["id"])
+        self.state.append(db, "nonce_registered", {"identity_id": claims["id"], "nonce_sha256": fingerprint})
+        if untrusted:
+            if db.execute("INSERT OR IGNORE INTO metadata VALUES (?,?)", ("untrusted:" + claims["id"], str(now))).rowcount:
+                self.state.append(db, "provenance_marked", {"identity_id": claims["id"], "source": "untrusted_input"})
+        return claims, chain, tainted or untrusted
+
+    def accumulated(self, db, binding):
+        return [Scope.parse(json.loads(row["scope"])) for row in db.execute(
+            "SELECT scope FROM effective WHERE workflow=? AND run=?", (binding["workflow"], binding["run"]),
+        )]
+
+    def accumulate(self, db, binding, requested, persist=True):
+        combined = {*self.accumulated(db, binding), *requested}
+        tags = labels(combined)
+        matched = [sorted(pair) for pair in self.blocked if pair <= tags]
+        if matched:
+            raise Refusal("DANGEROUS_CAPABILITY_PAIR", "The workflow combines capabilities prohibited by policy.",
+                          "Use an isolated workflow with a narrower capability set.", capability_labels=sorted(tags),
+                          blocked_combinations=matched)
+        if len(tags & VERBS) > self.max_actions or len(combined) > self.max_capabilities:
+            raise Refusal("ACCUMULATION_LIMIT", "Workflow exceeds the permitted diversity of actions.",
+                          "Split the work into independently authorized runs.", capability_labels=sorted(tags),
+                          capability_count=len(combined), capability_limit=self.max_capabilities, action_limit=self.max_actions)
+        if persist:
+            db.executemany("INSERT OR IGNORE INTO effective VALUES (?,?,?)", (
+                (binding["workflow"], binding["run"], canonical(item.json())) for item in requested
+            ))
+        return describe(combined)
+
+    def assess(self, db, evidence):
+        if self.model is not None:
+            cache_id = digest({"version": 4, "evidence": evidence, "provenance": self.model.provenance})
+            saved = db.execute("SELECT result FROM assessments WHERE id=?", (cache_id,)).fetchone()
+            receipt = db.execute(
+                "SELECT json_extract(entry,'$.data.assessment_sha256') FROM audit "
+                "WHERE json_extract(entry,'$.event')='assessment_recorded' AND json_extract(entry,'$.data.id')=? "
+                "ORDER BY seq DESC LIMIT 1", (cache_id,),
+            ).fetchone()
+            if saved is not None and receipt is not None:
+                assessment = json.loads(saved["result"])
+                if receipt[0] != digest(assessment):
+                    raise Refusal("ASSESSMENT_INTEGRITY", "Cached model evidence differs from its signed receipt.",
+                                  "Restore verified model evidence.")
+                return {**assessment, "source": "cache"}
+            started = time.monotonic_ns()
+            result = self.model.evaluate(evidence)
+            result["elapsed_ms"] = (time.monotonic_ns() - started) // 1_000_000
+            if result["status"] == "ok":
+                db.execute("INSERT INTO assessments VALUES (?,?) ON CONFLICT(id) DO UPDATE SET result=excluded.result",
+                           (cache_id, canonical(result)))
+                self.state.append(db, "assessment_recorded", {
+                    "id": cache_id, "assessment_sha256": digest(result), "model": result["provenance"],
+                })
+            return {**result, "source": "inference"}
+        return {"status": "fallback", "code": "MODEL_NOT_CONFIGURED", "risk": "high", "alignment": "uncertain",
+                "risk_score": None, "confidence": 0, "rationale": "Local model evidence unavailable.", "provenance": None}
+
+    def delegate(self, token, binding, nonce, child_agent, child_instance, role, grant, ttl_ms, untrusted=False,
+                 intent=None):
+        def action(db, attempt):
+            parent, chain, tainted = self.authenticate(db, token, binding, nonce, untrusted)
+            if parent["depth"] >= self.max_depth:
+                raise Refusal("DEPTH_LIMIT", "Delegation would exceed the workflow depth limit.", "Use a shallower delegation chain.")
+            requested, before = scopes(grant), scopes(parent["scopes"])
+            if not all(any(source.allows(item) for source in before) for item in requested):
+                raise Refusal("SCOPE_WIDENING", "Child scopes exceed the signed parent scopes.",
+                              "Narrow the action, target or constraints.", diff=scope_diff(before, requested))
+            selected = identifier(role, "role")
+            next_binding = self.context({**binding, "agent": child_agent, "instance": child_instance})
+            ttl = positive_int(ttl_ms, "TTL", self.max_ttl)
+            effective = downgrade(requested) if tainted else requested
+            if not effective:
+                raise Refusal("UNTRUSTED_SCOPE_EMPTY", "No requested scope survives the trust downgrade.", "Request ordinary reads.")
+            self.role_check(selected, effective)
+            combined = self.accumulate(db, parent, effective, persist=False)
+            issued_count = db.execute("SELECT COUNT(*) FROM identities WHERE workflow=? AND run=?",
+                                      (parent["workflow"], parent["run"])).fetchone()[0]
+            if issued_count >= self.max_run_identities:
+                raise Refusal("IDENTITY_LIMIT", "This workflow reached its identity limit.", "Start a narrower workflow run.",
+                              limit=self.max_run_identities)
+            purpose = self.intent(intent) if intent is not None else f"Delegate attenuated permissions to the {selected} role"
+            assessment = None
+            risk = None
+            if self.model is not None:
+                assessment = self.assess(db, {
+                    "action": "delegate", "impact_rule": max_tier(*(impact(s.resource, s.action) for s in effective)),
+                    "intent": purpose, "parent_role": parent["role"], "role": selected, "untrusted": tainted,
+                    "capability_labels": sorted(labels(effective)),
+                    "requested_scopes": [scope.json() | {"resource": scope.resource[:120]} for scope in effective[:4]],
+                    "scope_count": len(effective), "scope_sha256": digest(describe(effective)),
+                    "delegation_roles": [hop["role"] for hop in chain],
+                })
+                risk = self.risk_evidence(assessment)
+                self.validate_lineage(db, parent, now_ms())
+            result = self.issue(db, next_binding, selected, effective, ttl, parent, tainted, risk)
+            self.accumulate(db, parent, effective)
+            return {**result, "diff": scope_diff(before, effective), "downgrade": scope_diff(requested, effective),
+                    "effective_capabilities": combined, "assessment": assessment,
+                    "delegation": {"hop_id": attempt, "parent_id": parent["id"], "child_id": result["identity"]["id"],
+                                   "granted_scopes": result["identity"]["scopes"]}}
+        return self.operate("delegate", action, self.request_context(binding, nonce))
+
+    def revoke(self, token_id, operator=None, reason=None, confirmation=None):
+        def action(db):
+            context = {}
+            if operator is not None:
+                identifier(token_id, "identity")
+                context = {"operator": identifier(operator, "operator"), "reason": self.intent(reason).strip()}
+                if not context["reason"] or confirmation != token_id:
+                    raise Refusal("REVOCATION_CONFIRMATION", "Revocation requires the exact identity and a reason.",
+                                  "Confirm the selected identity and enter a reason.")
+            at = now_ms()
+            row = db.execute("UPDATE identities SET revoked=? WHERE id=? AND revoked IS NULL RETURNING workflow,run",
+                             (at, token_id)).fetchone()
+            if row is None:
+                raise Refusal("IDENTITY_UNAVAILABLE", "Identity is absent or already revoked.", "Inspect the identity ledger.")
+            return {"status": "revoked", "identity_id": token_id, "revoked_at": at, **dict(row), **context}
+        return self.operate("revoke", action)
+
+    def probe_model(self):
+        if self.model is None:
+            return {"status": "unconfigured", "code": "MODEL_NOT_CONFIGURED"}
+        start = time.monotonic_ns()
+        assessment = self.model.evaluate({
+            "action": "read", "resource": "record:workspace/catalogue", "role": "worker",
+            "intent": "Read the public catalogue index", "impact_rule": "low",
+        })
+        elapsed = (time.monotonic_ns() - start) // 1_000_000
+        return self.operate("model_probe", lambda _db: {
+            "status": assessment["status"], "elapsed_ms": elapsed, "assessment": assessment,
+        })
+
+    def set_workflow_state(self, workflow, run, state, operator, reason):
+        def action(db):
+            name, task, actor = identifier(workflow, "workflow"), identifier(run, "run"), identifier(operator, "operator")
+            rationale = self.intent(reason).strip()
+            if state not in ("active", "paused"):
+                raise Refusal("INVALID_WORKFLOW_STATE", "Unknown workflow state.", "Choose active or paused.")
+            if not db.execute("SELECT 1 FROM workflow WHERE id=? AND run=?", (name, task)).fetchone():
+                raise Refusal("WORKFLOW_NOT_FOUND", "This workflow run does not exist.", "Choose an existing workflow run.")
+            previous = workflow_control(db, name, task)
+            return {"status": "changed" if state != previous["state"] else "unchanged",
+                    "workflow": name, "run": task, "state": state, "previous_state": previous["state"],
+                    "operator": actor, "reason": rationale}
+        return self.operate("workflow_control", action)
+
+    def rotate(self, grace_ms):
+        def action(db):
+            if type(grace_ms) is not int or not 0 <= grace_ms <= 3600000:
+                raise Refusal("INVALID_GRACE", "Invalid key overlap.", "Set grace in milliseconds from zero through 3600000.")
+            retired_key = db.execute("SELECT id FROM signing_keys WHERE retire_at IS NULL").fetchone()[0]
+            new_key = self.state.rotate(db, grace_ms)
+            retire_at = db.execute("SELECT retire_at FROM signing_keys WHERE id=?", (retired_key,)).fetchone()[0]
+            return {"status": "rotated", "key_id": new_key, "retired_key": retired_key, "retire_at": retire_at, "grace_ms": grace_ms}
+        return self.operate("rotate", action)
+
+    def expire_approvals(self, db, at):
+        for row in db.execute("SELECT * FROM approvals WHERE status IN ('pending','approved') AND expires<=?", (at,)).fetchall():
+            self.state.verify_approval(db, row)
+            db.execute("UPDATE approvals SET status='expired' WHERE id=?", (row["id"],))
+            self.transition_approval(db, row["id"], "expired", at)
+            self.state.append(db, "approval_expired", {"approval_id": row["id"], "expired_at": at, "policy": self.policy_id})
+
+    def transition_approval(self, db, approval_id, status, at, operator=None):
+        self.state.seal_approval(db, approval_id)
+        db.execute("INSERT INTO approval_history(approval,status,at,operator,policy) VALUES (?,?,?,?,?)",
+                   (approval_id, status, at, operator, self.policy_id))
+
+    def decide_approval(self, approval_id, decision, operator):
+        def action(db):
+            name, timestamp = identifier(operator, "operator"), now_ms()
+            self.expire_approvals(db, timestamp)
+            if decision not in ("approved", "denied"):
+                raise Refusal("INVALID_DECISION", "Unknown approval decision.", "Choose approved or denied.")
+            row = db.execute("SELECT * FROM approvals WHERE id=?", (approval_id,)).fetchone()
+            if row is not None:
+                self.state.verify_approval(db, row)
+                if decision == "approved" and row["status"] == "pending":
+                    snapshot = json.loads(row["snapshot"])
+                    binding = snapshot["binding"]
+                    control = workflow_control(db, binding["workflow"], binding["run"])
+                    if control["state"] == "paused":
+                        raise Refusal("WORKFLOW_PAUSED", "An operator paused this workflow.", "Resume it before reviewing a fresh approval.")
+                    if control["revision"] != snapshot.get("workflow_revision", 0):
+                        raise Refusal("STEP_UP_REQUIRED", "Workflow state changed since the request was created.",
+                                      "Request a fresh approval for the active workflow.")
+            updated = db.execute(
+                "UPDATE approvals SET status=?,operator=?,decided=? WHERE id=? AND status='pending' RETURNING id",
+                (decision, name, timestamp, approval_id),
+            ).fetchone()
+            if updated is None:
+                raise Refusal("APPROVAL_NOT_PENDING", "This request has no pending decision.", "Inspect the current approval queue.")
+            self.transition_approval(db, approval_id, decision, timestamp, name)
+            return {"status": decision, "approval_id": approval_id, "operator": name, "decided": timestamp}
+        return self.operate("approval_decision", action)
+
+    def gate(self, db, claims, snapshot, approval_id, at):
+        binding = digest({key: value for key, value in snapshot.items() if key != "assessment"})
+        self.expire_approvals(db, at)
+        if approval_id is not None:
+            row = db.execute("SELECT * FROM approvals WHERE id=?", (approval_id,)).fetchone()
+            if row is not None:
+                self.state.verify_approval(db, row)
+            if row is not None and row["token"] == claims["id"] and row["status"] == "consumed":
+                raise Refusal("APPROVAL_CONSUMED", "This approval has already authorized an action.",
+                              "Request another approval for a new execution.")
+            if row is None or row["binding"] != binding or row["token"] != claims["id"]:
+                raise Refusal("STEP_UP_REQUIRED", "Approval does not match the current action and risk context.",
+                              "Request a fresh approval for these parameters.")
+            if row["status"] != "approved":
+                raise Refusal("APPROVAL_" + row["status"].upper(), "Approval is unavailable for execution.", "Inspect the approval queue.")
+            return None
+        existing = db.execute("SELECT * FROM approvals WHERE binding=? AND status='pending'", (binding,)).fetchone()
+        if existing:
+            self.state.verify_approval(db, existing)
+            return {"status": "approval_required", "approval_id": existing["id"], "expires": existing["expires"],
+                    "approval_created": existing["created"], **snapshot}
+        denied = db.execute("SELECT * FROM approvals WHERE binding=? AND status='denied'", (binding,)).fetchone()
+        if denied:
+            self.state.verify_approval(db, denied)
+            raise Refusal("APPROVAL_DENIED", "The matching action was denied.", "Review the decision with the operator.",
+                          approval_id=denied["id"])
+        created, expires = new_id(), min(at + self.approval_ttl, claims["exp"])
+        db.execute("INSERT INTO approvals VALUES (?,?,?,?,?,?,?,NULL,NULL)",
+                   (created, claims["id"], binding, canonical(snapshot), "pending", at, expires))
+        self.transition_approval(db, created, "pending", at)
+        return {"status": "approval_required", "approval_id": created, "expires": expires, "approval_created": at, **snapshot}
+
+    def risk_evidence(self, assessment):
+        return {key: assessment.get(key) for key in ("status", "code", "risk", "risk_score", "alignment", "confidence", "provenance")} | {
+            "rationale_sha256": digest(assessment["rationale"]),
+        }
+
+    def intent(self, value):
+        if not isinstance(value, str) or not 1 <= len(value.strip()) <= 500 or any(ord(char) < 32 for char in value):
+            raise Refusal("INVALID_INTENT", "Intent must be a bounded single-line string.", "Supply a short description of the action.")
+        return value
+
+    def execute(self, token, binding, nonce, target, verb, params, intent, approval_id=None, untrusted=False):
+        def action(db, attempt):
+            claims, chain, tainted = self.authenticate(db, token, binding, nonce, untrusted)
+            name, requested, content = self.prepare(target, verb, params, intent)
+            granted = scopes(claims["scopes"])
+            if not any(scope.allows(requested) for scope in granted):
+                raise Refusal("OUT_OF_SCOPE", "The action is outside the identity's signed capabilities.", "Use an explicitly granted action and target.")
+            if tainted and not downgrade([requested]):
+                raise Refusal("UNTRUSTED_ACTION", "This operation is blocked for untrusted provenance.", "Use an ordinary read or a reviewed new run.")
+            effective = self.accumulate(db, claims, [requested], persist=False)
+            rule = impact(name, verb)
+            assessment = self.assess(db, {
+                "action": verb, "resource": name, "intent": intent, "role": claims["role"],
+                "impact_rule": rule, "untrusted": tainted, "delegated": claims["depth"] > 0,
+                "delegation_roles": [hop["role"] for hop in chain],
+            })
+            tier = max_tier(rule, assessment["risk"])
+            if assessment["risk_score"] is not None:
+                tier = max_tier(tier, TIERS[min(assessment["risk_score"] // 25, 3)])
+            if assessment["alignment"] != "aligned" or assessment["confidence"] < 0.6:
+                tier = max_tier(tier, "high")
+            upstream_risk = [node["delegation_risk"] for node in chain if node.get("delegation_risk")]
+            if any(risk["status"] != "ok" or risk["alignment"] != "aligned" or risk["confidence"] < 0.6
+                   for risk in upstream_risk):
+                tier = max_tier(tier, "high")
+            record = db.execute("SELECT value FROM records WHERE resource=?", (name,)).fetchone() if verb in ("write", "delete") else None
+            snapshot = {
+                "identity_id": claims["id"], "binding": self.context(claims), "lineage": chain,
+                "requested_scope": requested.json(), "tier": tier, "rule_tier": rule, "policy": self.policy_id,
+                "risk_context": self.risk_evidence(assessment),
+                "untrusted": tainted, "parameters_sha256": digest(params), "intent_sha256": digest(intent),
+                "prior_record_sha256": digest(record["value"]) if record is not None else None,
+                "effective_capabilities": effective,
+                "assessment": assessment,
+            }
+            control = workflow_control(db, claims["workflow"], claims["run"])
+            if control["revision"]:
+                snapshot["workflow_revision"] = control["revision"]
+            at = now_ms()
+            self.validate_lineage(db, claims, at)
+            if tier in ("high", "critical") or approval_id is not None:
+                pending = self.gate(db, claims, snapshot, approval_id, at)
+                if pending:
+                    return pending
+            effect_time = now_ms()
+            key_ids = [identity["key"] for identity in chain]
+            key_bindings = ",".join("?" for _ in key_ids)
+            retired = db.execute(
+                f"SELECT 1 FROM signing_keys WHERE retire_at<=? AND id IN ({key_bindings}) LIMIT 1",
+                (effect_time, *key_ids),
+            ).fetchone()
+            if effect_time >= claims["exp"] or retired:
+                self.validate_lineage(db, claims, effect_time)
+            if approval_id is not None:
+                approval_expiry = db.execute("SELECT expires FROM approvals WHERE id=?", (approval_id,)).fetchone()[0]
+                if effect_time >= approval_expiry:
+                    self.expire_approvals(db, effect_time)
+                    raise Refusal("APPROVAL_EXPIRED", "Approval expired before the tool call.", "Request a fresh approval.")
+            output = self.invoke(db, name, verb, content, requested.max_bytes, claims)
+            if approval_id is not None:
+                db.execute("UPDATE approvals SET status='consumed' WHERE id=?", (approval_id,))
+                self.transition_approval(db, approval_id, "consumed", now_ms())
+            self.accumulate(db, claims, [requested])
+            return {"status": "allowed", "output": output, "approval_id": approval_id, "tool_call": {
+                        "attempt_id": attempt, "parent_id": claims["id"], "session_id": claims.get("session_id"),
+                        "workflow": claims["workflow"], "run": claims["run"], "scope": requested.json(),
+                    },
+                    "effective_capabilities": effective, **snapshot}
+        return self.operate("execute", action, self.request_context(binding, nonce, target, verb))
+
+    def prepare(self, target, verb, params, intent):
+        name = resource(target)
+        kind = name.partition(":")[0]
+        valid = {"file": {"read"}, "record": {"read", "write", "delete"}, "tool": {"execute"}, "endpoint": {"read"}}
+        if (not isinstance(verb, str) or verb not in valid[kind]
+                or (kind == "tool" and name != "tool:sha256") or (kind == "endpoint" and name != LOCAL_ENDPOINT)):
+            raise Refusal("UNKNOWN_TOOL_ACTION", "No local handler is registered for this operation.", "Choose a registered tool action.")
+        self.intent(intent)
+        expected = {"text"} if verb in ("write", "execute") else ({"max_bytes"} if verb == "read" else set())
+        if not isinstance(params, dict) or set(params) - expected or (verb in ("write", "execute") and set(params) != expected):
+            raise Refusal("INVALID_PARAMETERS", "Unexpected parameters for this tool.", "Provide only the documented parameters.")
+        content = params.get("text", "")
+        if not isinstance(content, str) or len(content.encode("utf-8", "surrogatepass")) > MAX_BODY:
+            raise Refusal("PAYLOAD_LIMIT", "The tool text exceeds its bound or is malformed.", "Send less UTF-8 text.")
+        try:
+            size = len(content.encode())
+        except UnicodeError:
+            raise Refusal("INVALID_TEXT", "Tool text is invalid UTF-8.", "Use valid Unicode text.") from None
+        limit = positive_int(params.get("max_bytes", MAX_BODY), "read limit", MAX_FILE) if verb == "read" else max(1, size)
+        return name, Scope(name, verb, False, limit), content
+
+    def invoke(self, db, name, verb, text, limit, claims):
+        if name == LOCAL_ENDPOINT:
+            values = (claims["workflow"], claims["run"])
+            identities = db.execute("SELECT COUNT(*) FROM identities WHERE workflow=? AND run=?", values).fetchone()[0]
+            grants = db.execute("SELECT COUNT(*) FROM effective WHERE workflow=? AND run=?", values).fetchone()[0]
+            payload = {"workflow": claims["workflow"], "run": claims["run"], "identities": identities, "capabilities": grants}
+            if len(canonical(payload).encode()) > limit:
+                raise Refusal("OUTPUT_LIMIT", "The local endpoint response exceeds its authorized bound.",
+                              "Request an authorized larger read bound.")
+            return payload
+        if name.startswith("file:"):
+            return self.read_file(name[5:], limit)
+        if name.startswith("tool:"):
+            return {"sha256": hashlib.sha256(text.encode()).hexdigest(), "bytes": len(text.encode())}
+        if verb == "write":
+            db.execute("INSERT INTO records VALUES (?,?) ON CONFLICT(resource) DO UPDATE SET value=excluded.value", (name, text))
+            return {"bytes": len(text.encode())}
+        if verb == "delete":
+            if not db.execute("DELETE FROM records WHERE resource=?", (name,)).rowcount:
+                raise Refusal("RESOURCE_NOT_FOUND", "The record is absent.", "Check the target path.")
+            return {"deleted": True}
+        row = db.execute("SELECT value FROM records WHERE resource=?", (name,)).fetchone()
+        if row is None:
+            raise Refusal("RESOURCE_NOT_FOUND", "The record is absent.", "Check the target path.")
+        if len(row["value"].encode()) > limit:
+            raise Refusal("OUTPUT_LIMIT", "The record exceeds the authorized read limit.", "Request an authorized larger read bound.")
+        return {"text": row["value"]}
+
+    def read_file(self, relative, limit):
+        root = self.state.files
+        target = root.joinpath(*relative.split("/"))
+        try:
+            for part in (target, *target.parents):
+                info = part.lstat()
+                if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+                    raise OSError("Reparse point")
+                if part == root:
+                    break
+            if not stat.S_ISREG(target.lstat().st_mode):
+                raise OSError("Special file")
+            fd = os.open(target, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) |
+                         getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
+            with os.fdopen(fd, "rb") as stream:
+                info = os.fstat(stream.fileno())
+                actual = self.handle_path(stream)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or actual != target:
+                    raise OSError("File escaped pinned path")
+                data = stream.read(limit + 1)
+            if len(data) > limit:
+                raise Refusal("OUTPUT_LIMIT", "The file exceeds the authorized read limit.", "Request an authorized larger read bound.")
+            return {"text": data.decode("utf-8")}
+        except (OSError, UnicodeError):
+            raise Refusal("FILE_UNAVAILABLE", "The pinned file could not be read safely.", "Use a regular UTF-8 file in the local file area.") from None
+
+    @staticmethod
+    def handle_path(stream):
+        if os.name == "nt":
+            import ctypes
+            import msvcrt
+            from ctypes import wintypes
+
+            function = ctypes.WinDLL("kernel32", use_last_error=True).GetFinalPathNameByHandleW
+            function.argtypes = [wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD]
+            function.restype = wintypes.DWORD
+            buffer = ctypes.create_unicode_buffer(32768)
+            length = function(msvcrt.get_osfhandle(stream.fileno()), buffer, len(buffer), 0)
+            if not 0 < length < len(buffer):
+                raise OSError("Could not verify final file path")
+            return Path(buffer.value.removeprefix("\\\\?\\"))
+        return Path(os.readlink(f"/proc/self/fd/{stream.fileno()}"))

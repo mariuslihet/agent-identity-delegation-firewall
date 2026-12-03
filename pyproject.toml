@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-identity-delegation-firewall"
+version = "0.1.0"
+description = "Offline identity, delegation and tool authorization for local agents"
+requires-python = ">=3.12"
+dependencies = ["cryptography>=43"]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[project.scripts]
+aidfw = "aidfw.cli:main"
+
+[tool.setuptools.package-data]
+aidfw = ["static/*", "weights.json"]
+
+[tool.setuptools.packages.find]
+include = ["aidfw*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
