@@ -40,7 +40,7 @@ DEFAULT_POLICY = {
 
 
 class Firewall:
-    def __init__(self, directory, policy=None, model=None):
+    def __init__(self, directory, policy=None, model=None, *, model_setup=None, model_loader=None):
         config = policy if policy is not None else DEFAULT_POLICY
         self.max_depth = positive_int(config["max_depth"], "delegation depth", 16)
         self.max_ttl = positive_int(config["max_ttl_ms"], "identity TTL", 3600000)
@@ -57,9 +57,20 @@ class Firewall:
             raise ValueError("blocked_combinations must contain distinct registered capability labels.")
         self.blocked = [set(pair) for pair in pairs]
         self.roles = {identifier(name, "role"): scopes(grant) for name, grant in config["roles"].items()}
+        self.policy_document = canonical(config)
         self.policy_id = digest(config)
         self.state = State(directory)
         self.model = model
+        self.model_setup = model_setup
+        self.model_loader = model_loader
+
+    def discover_model(self):
+        if self.model is None and self.model_loader is not None:
+            model, report = self.model_loader()
+            with self.state.transaction() as _db:
+                self.model_setup = report
+                self.model = model
+        return self.model_setup or {"status": "configured" if self.model else "needs_setup", "checks": []}
 
     def record(self, db, operation, attempt, result):
         data = {"attempt": attempt, "policy": self.policy_id, **result}
@@ -251,23 +262,32 @@ class Firewall:
             ))
         return describe(combined)
 
+    def cached_assessment(self, db, evidence, model):
+        cache_id = digest({"version": 4, "evidence": evidence, "provenance": model.provenance})
+        saved = db.execute("SELECT result FROM assessments WHERE id=?", (cache_id,)).fetchone()
+        if saved is None:
+            return cache_id, None
+        receipt = db.execute(
+            "SELECT json_extract(entry,'$.data.assessment_sha256') FROM audit "
+            "WHERE json_extract(entry,'$.event')='assessment_recorded' AND json_extract(entry,'$.data.id')=? "
+            "ORDER BY seq DESC LIMIT 1", (cache_id,),
+        ).fetchone()
+        if receipt is None:
+            return cache_id, None
+        assessment = json.loads(saved["result"])
+        if receipt[0] != digest(assessment):
+            raise Refusal("ASSESSMENT_INTEGRITY", "Cached model evidence differs from its signed receipt.",
+                          "Restore verified model evidence.")
+        return cache_id, {**assessment, "source": "cache"}
+
     def assess(self, db, evidence):
-        if self.model is not None:
-            cache_id = digest({"version": 4, "evidence": evidence, "provenance": self.model.provenance})
-            saved = db.execute("SELECT result FROM assessments WHERE id=?", (cache_id,)).fetchone()
-            receipt = db.execute(
-                "SELECT json_extract(entry,'$.data.assessment_sha256') FROM audit "
-                "WHERE json_extract(entry,'$.event')='assessment_recorded' AND json_extract(entry,'$.data.id')=? "
-                "ORDER BY seq DESC LIMIT 1", (cache_id,),
-            ).fetchone()
-            if saved is not None and receipt is not None:
-                assessment = json.loads(saved["result"])
-                if receipt[0] != digest(assessment):
-                    raise Refusal("ASSESSMENT_INTEGRITY", "Cached model evidence differs from its signed receipt.",
-                                  "Restore verified model evidence.")
-                return {**assessment, "source": "cache"}
+        model = self.model
+        if model is not None:
+            cache_id, cached = self.cached_assessment(db, evidence, model)
+            if cached is not None:
+                return cached
             started = time.monotonic_ns()
-            result = self.model.evaluate(evidence)
+            result = model.evaluate(evidence)
             result["elapsed_ms"] = (time.monotonic_ns() - started) // 1_000_000
             if result["status"] == "ok":
                 db.execute("INSERT INTO assessments VALUES (?,?) ON CONFLICT(id) DO UPDATE SET result=excluded.result",
@@ -368,6 +388,31 @@ class Firewall:
                     "operator": actor, "reason": rationale}
         return self.operate("workflow_control", action)
 
+    def add_workflow_note(self, workflow, run, operator, note):
+        def action(db):
+            name, task, actor = identifier(workflow, "workflow"), identifier(run, "run"), identifier(operator, "operator")
+            text = self.intent(note).strip()
+            if not db.execute("SELECT 1 FROM workflow WHERE id=? AND run=?", (name, task)).fetchone():
+                raise Refusal("WORKFLOW_NOT_FOUND", "This workflow run does not exist.", "Choose an existing workflow run.")
+            return {"status": "recorded", "workflow": name, "run": task, "operator": actor, "note": text}
+        return self.operate("workflow_note", action)
+
+    def set_workflow_watch(self, workflow, run, operator, watched):
+        def action(db):
+            name, task, actor = identifier(workflow, "workflow"), identifier(run, "run"), identifier(operator, "operator")
+            if type(watched) is not bool:
+                raise Refusal("INVALID_WATCH_STATE", "Watch state must be true or false.", "Select a watchlist action.")
+            if not db.execute("SELECT 1 FROM workflow WHERE id=? AND run=?", (name, task)).fetchone():
+                raise Refusal("WORKFLOW_NOT_FOUND", "This workflow run does not exist.", "Choose an existing workflow run.")
+            if watched:
+                changed = db.execute("INSERT OR IGNORE INTO workflow_watch VALUES (?,?,?,?)",
+                                     (name, task, actor, now_ms())).rowcount
+            else:
+                changed = db.execute("DELETE FROM workflow_watch WHERE workflow=? AND run=?", (name, task)).rowcount
+            return {"status": "changed" if changed else "unchanged", "workflow": name, "run": task,
+                    "operator": actor, "watched": watched}
+        return self.operate("workflow_watch", action)
+
     def rotate(self, grace_ms):
         def action(db):
             if type(grace_ms) is not int or not 0 <= grace_ms <= 3600000:
@@ -460,31 +505,71 @@ class Firewall:
             raise Refusal("INVALID_INTENT", "Intent must be a bounded single-line string.", "Supply a short description of the action.")
         return value
 
-    def execute(self, token, binding, nonce, target, verb, params, intent, approval_id=None, untrusted=False):
-        def action(db, attempt):
-            claims, chain, tainted = self.authenticate(db, token, binding, nonce, untrusted)
-            name, requested, content = self.prepare(target, verb, params, intent)
-            granted = scopes(claims["scopes"])
-            if not any(scope.allows(requested) for scope in granted):
-                raise Refusal("OUT_OF_SCOPE", "The action is outside the identity's signed capabilities.", "Use an explicitly granted action and target.")
-            if tainted and not downgrade([requested]):
-                raise Refusal("UNTRUSTED_ACTION", "This operation is blocked for untrusted provenance.", "Use an ordinary read or a reviewed new run.")
-            effective = self.accumulate(db, claims, [requested], persist=False)
-            rule = impact(name, verb)
-            assessment = self.assess(db, {
-                "action": verb, "resource": name, "intent": intent, "role": claims["role"],
-                "impact_rule": rule, "untrusted": tainted, "delegated": claims["depth"] > 0,
-                "delegation_roles": [hop["role"] for hop in chain],
-            })
-            tier = max_tier(rule, assessment["risk"])
+    def action_policy(self, db, claims, chain, tainted, target, verb, params, intent):
+        name, requested, content = self.prepare(target, verb, params, intent)
+        if not any(scope.allows(requested) for scope in scopes(claims["scopes"])):
+            raise Refusal("OUT_OF_SCOPE", "The action is outside the identity's signed capabilities.", "Use an explicitly granted action and target.")
+        if tainted and not downgrade([requested]):
+            raise Refusal("UNTRUSTED_ACTION", "This operation is blocked for untrusted provenance.", "Use an ordinary read or a reviewed new run.")
+        effective = self.accumulate(db, claims, [requested], persist=False)
+        evidence = {
+            "action": verb, "resource": name, "intent": intent, "role": claims["role"],
+            "impact_rule": impact(name, verb), "untrusted": tainted, "delegated": claims["depth"] > 0,
+            "delegation_roles": [hop["role"] for hop in chain],
+        }
+        return requested, content, effective, evidence
+
+    def action_tier(self, rule, chain, assessment=None):
+        tier = rule
+        if assessment is not None:
+            tier = max_tier(tier, assessment["risk"])
             if assessment["risk_score"] is not None:
                 tier = max_tier(tier, TIERS[min(assessment["risk_score"] // 25, 3)])
             if assessment["alignment"] != "aligned" or assessment["confidence"] < 0.6:
                 tier = max_tier(tier, "high")
-            upstream_risk = [node["delegation_risk"] for node in chain if node.get("delegation_risk")]
-            if any(risk["status"] != "ok" or risk["alignment"] != "aligned" or risk["confidence"] < 0.6
-                   for risk in upstream_risk):
-                tier = max_tier(tier, "high")
+        upstream = [node["delegation_risk"] for node in chain if node.get("delegation_risk")]
+        if any(risk["status"] != "ok" or risk["alignment"] != "aligned" or risk["confidence"] < 0.6 for risk in upstream):
+            tier = max_tier(tier, "high")
+        return tier
+
+    def preview(self, workflow, run, identity_id, target, verb, params, intent, untrusted=False):
+        try:
+            binding = (identifier(identity_id, "identity"), identifier(workflow, "workflow"), identifier(run, "run"))
+            if type(untrusted) is not bool:
+                raise Refusal("INVALID_PROVENANCE", "Provenance must be a boolean.", "Select trusted or untrusted input.")
+            with self.state.transaction(check_audit=False) as db:
+                audit = self.state.inspect_audit(db)
+                if not audit["valid"]:
+                    raise Refusal(audit["code"], "The audit ledger failed verification.", "Verify the ledger before previewing policy.")
+                row = db.execute("SELECT claims FROM identities WHERE id=? AND workflow=? AND run=?", binding).fetchone()
+                if row is None:
+                    raise Refusal("IDENTITY_UNAVAILABLE", "The identity does not belong to this workflow run.", "Select an issued identity from the run.")
+                claims = json.loads(row["claims"])
+                chain, tainted = self.validate_lineage(db, claims, now_ms())
+                requested, _, effective, evidence = self.action_policy(db, claims, chain, tainted or untrusted,
+                                                                       target, verb, params, intent)
+                model = self.model
+                assessment = self.cached_assessment(db, evidence, model)[1] if model is not None else self.assess(db, evidence)
+                rule = evidence["impact_rule"]
+                tier = self.action_tier(rule, chain, assessment)
+                status = "approval_expected" if tier in ("high", "critical") else "model_review_needed" if assessment is None else "eligible"
+                return {"status": status, "policy": self.policy_id, "identity_id": claims["id"],
+                        "requested_scope": requested.json(), "rule_tier": rule, "minimum_tier": tier,
+                        "model_evidence": "not_evaluated" if assessment is None else assessment["status"],
+                        "assessment": assessment, "effective_capability_count": len(effective),
+                        "lineage": [{"id": hop["id"], "agent": hop["agent"], "role": hop["role"]} for hop in chain],
+                        "untrusted": evidence["untrusted"], "preview": True}
+        except Refusal as error:
+            return {**error.payload, "preview": True}
+
+    def execute(self, token, binding, nonce, target, verb, params, intent, approval_id=None, untrusted=False):
+        def action(db, attempt):
+            claims, chain, tainted = self.authenticate(db, token, binding, nonce, untrusted)
+            requested, content, effective, evidence = self.action_policy(db, claims, chain, tainted,
+                                                                          target, verb, params, intent)
+            name, rule = requested.resource, evidence["impact_rule"]
+            assessment = self.assess(db, evidence)
+            tier = self.action_tier(rule, chain, assessment)
             record = db.execute("SELECT value FROM records WHERE resource=?", (name,)).fetchone() if verb in ("write", "delete") else None
             snapshot = {
                 "identity_id": claims["id"], "binding": self.context(claims), "lineage": chain,

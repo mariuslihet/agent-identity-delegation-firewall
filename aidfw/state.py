@@ -2,6 +2,7 @@ import base64
 import binascii
 import json
 import os
+import secrets
 import sqlite3
 import time
 import uuid
@@ -22,6 +23,10 @@ CREATE TABLE IF NOT EXISTS signing_keys (
 CREATE UNIQUE INDEX IF NOT EXISTS active_key ON signing_keys ((1)) WHERE retire_at IS NULL;
 CREATE TABLE IF NOT EXISTS workflow (
   id TEXT NOT NULL, run TEXT NOT NULL, root TEXT NOT NULL, PRIMARY KEY (id, run)
+);
+CREATE TABLE IF NOT EXISTS workflow_watch (
+  workflow TEXT NOT NULL, run TEXT NOT NULL, operator TEXT NOT NULL, at INTEGER NOT NULL,
+  PRIMARY KEY (workflow, run), FOREIGN KEY (workflow, run) REFERENCES workflow(id, run)
 );
 CREATE TABLE IF NOT EXISTS identities (
   id TEXT PRIMARY KEY, parent TEXT REFERENCES identities(id), workflow TEXT NOT NULL,
@@ -161,6 +166,46 @@ class State:
             db.execute("INSERT INTO metadata VALUES ('local_operator',?)", (operator,))
             self.append(db, "operator_assigned", {"operator": operator})
             return operator
+
+    def read_operator_access(self):
+        path = self.keys / "operator-access"
+        with path.open("rb") as stream:
+            secret = stream.read(33)
+        if len(secret) != 32:
+            raise ValueError("The operator access file is invalid. Run access-link --rotate to replace it.")
+        return b64(secret)
+
+    def operator_access(self, *, rotate=False):
+        if not rotate:
+            try:
+                return self.read_operator_access()
+            except FileNotFoundError:
+                pass
+        path = self.keys / "operator-access"
+        with self.transaction(check_audit=False):
+            if not rotate:
+                try:
+                    return self.read_operator_access()
+                except FileNotFoundError:
+                    pass
+            secret = secrets.token_bytes(32)
+            temporary = self.keys / ("operator-access." + new_id())
+            try:
+                private_file(temporary, secret)
+                temporary.replace(path)
+            finally:
+                temporary.unlink(missing_ok=True)
+            return b64(secret)
+
+    def dashboard_port(self, port=None):
+        if port is not None:
+            with self.transaction(check_audit=False) as db:
+                db.execute("INSERT INTO metadata VALUES ('dashboard_port',?) "
+                           "ON CONFLICT(name) DO UPDATE SET value=excluded.value", (str(port),))
+            return port
+        with self.connection() as db:
+            row = db.execute("SELECT value FROM metadata WHERE name='dashboard_port'").fetchone()
+        return int(row["value"]) if row else 8765
 
     def sign(self, db, message):
         key = db.execute("SELECT id,public FROM signing_keys WHERE retire_at IS NULL").fetchone()

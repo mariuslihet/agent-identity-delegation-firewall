@@ -112,9 +112,9 @@ def test_expiration_rotation_tamper_and_replay(tmp_path):
     nonce = new_id()
     assert execute(firewall, active, other, "record:workspace/irises", nonce=nonce)["code"] == "OUT_OF_SCOPE"
     assert execute(firewall, active, other, grant["resource"], nonce=nonce)["code"] == "REPLAY"
-    firewall.rotate(150)
+    rotation = firewall.rotate(1500)
     assert execute(firewall, active, other, "record:workspace/irises")["code"] == "OUT_OF_SCOPE"
-    time.sleep(0.16)
+    time.sleep(max(0, rotation["retire_at"] / 1000 - time.time()) + 0.02)
     assert execute(firewall, active, other, grant["resource"])["code"] == "KEY_RETIRED"
 
 
@@ -131,7 +131,7 @@ def test_role_drift_and_portable_targets(tmp_path):
 
 
 def test_approval_denial_expiry_and_step_up(tmp_path):
-    policy = {**DEFAULT_POLICY, "approval_ttl_ms": 150}
+    policy = {**DEFAULT_POLICY, "approval_ttl_ms": 3000}
     firewall = Firewall(tmp_path, policy)
     ctx = binding("observatory")
     target = "record:workspace/calibration"
@@ -143,7 +143,7 @@ def test_approval_denial_expiry_and_step_up(tmp_path):
     assert firewall.decide_approval(pending["approval_id"], "approved", "duty_officer")["status"] == "approved"
     reassess = execute(firewall, root, ctx, target, "write", {"text": "West telescope"}, approval_id=pending["approval_id"])
     assert reassess["code"] == "STEP_UP_REQUIRED"
-    time.sleep(0.16)
+    time.sleep(max(0, pending["expires"] / 1000 - time.time()) + 0.02)
     assert execute(firewall, root, ctx, target, "write", setup, approval_id=pending["approval_id"])["code"] == "APPROVAL_EXPIRED"
     next_request = execute(firewall, root, ctx, target, "write", {"text": "Clean eyepiece reference"})
     assert firewall.decide_approval(next_request["approval_id"], "denied", "shift_lead")["status"] == "denied"

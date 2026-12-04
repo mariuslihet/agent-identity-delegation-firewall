@@ -18,6 +18,7 @@ from aidfw.web import server_for
 
 def cli(tmp_path, *arguments, data=None):
     return subprocess.run([sys.executable, "-m", "aidfw", "--state", str(tmp_path), *arguments],
+                          env={**os.environ, "AIDFW_OLLAMA": str(tmp_path / "no-configured-runtime")},
                           input=json.dumps(data) if data is not None else None,
                           capture_output=True, text=True, timeout=30)
 
@@ -222,6 +223,9 @@ def test_real_browser_renders_chain_and_completes_an_approval(tmp_path):
         checkpoint, = downloads.glob("aidfw-checkpoint-*.json")
         verification = cli(tmp_path / "state", "audit-verify", "--checkpoint", str(checkpoint))
         assert verification.returncode == 0 and json.loads(verification.stdout)["valid"]
+        evidence_file, = downloads.glob("aidfw-evidence-*.json")
+        proof = cli(tmp_path / "state", "evidence-verify", str(evidence_file))
+        assert proof.returncode == 0 and json.loads(proof.stdout)["valid"]
     finally:
         if process and process.poll() is None:
             process.terminate()
@@ -264,6 +268,12 @@ def test_real_gguf_workflow_inference_and_hard_timeout(tmp_path):
         assert run["status"] == "allowed", run
         assert run["read"]["assessment"]["status"] == "ok"
         assert run["read"]["output"]["text"] == "Calibrated rainfall gauge observations for the hillside station"
+        completed_read = run["read"]
+        preview = firewall.preview(
+            completed_read["binding"]["workflow"], completed_read["binding"]["run"], completed_read["identity_id"],
+            completed_read["requested_scope"]["resource"], "read", {}, "Read back the routine weather workspace note",
+        )
+        assert preview["assessment"]["source"] == "cache" and preview["minimum_tier"] == completed_read["tier"]
         with firewall.state.connection() as db:
             results = [json.loads(row[0]) for row in db.execute(
                 "SELECT json_extract(entry,'$.data.assessment') FROM audit "

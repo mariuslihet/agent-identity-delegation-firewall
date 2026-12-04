@@ -1,13 +1,18 @@
+import errno
 import hmac
 import json
-import secrets
+import os
+import socket
+import sys
 import threading
+import webbrowser
 from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from .inspection import approval_page, audit_page, signed_approval_history, workflow_directory, workflow_report
+from .inspection import (approval_page, audit_event, audit_page, compare_workflows, signed_approval_history,
+                         verify_workflow_evidence, workflow_directory, workflow_evidence, workflow_report)
 from .policy import Refusal, canonical, describe, positive_int
 from .scenario import CASES, resume_scenario, run_scenario
 from .state import now_ms
@@ -17,9 +22,84 @@ STATIC = Path(__file__).with_name("static")
 ASSETS = {"/": ("index.html", "text/html"), "/style.css": ("style.css", "text/css"),
           "/app.js": ("app.js", "text/javascript")}
 BODY_LIMIT = 65536
-OPERATOR_READS = {"/api/overview", "/api/workflow", "/api/workflows", "/api/audit",
-                  "/api/approvals", "/api/checkpoint", "/api/runtime"}
+EVIDENCE_LIMIT = 16 * 1024 * 1024
+OPERATOR_READS = {"/api/overview", "/api/workflow", "/api/workflow/evidence", "/api/workflow/compare", "/api/workflows", "/api/audit", "/api/audit/event",
+                  "/api/approvals", "/api/checkpoint", "/api/runtime", "/api/telemetry", "/api/policy/export"}
 DAY_MS = 86400000
+TELEMETRY_WINDOWS = {"24h": DAY_MS, "7d": 7 * DAY_MS, "30d": 30 * DAY_MS, "all": None}
+
+
+class DashboardServer(ThreadingHTTPServer):
+    allow_reuse_address = os.name != "nt"
+
+    def server_bind(self):
+        if os.name == "nt":
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
+def telemetry(db, window="all", *, overview_activity=False, compare=False):
+    if window not in TELEMETRY_WINDOWS:
+        raise ValueError("Invalid telemetry period")
+    now = now_ms()
+    duration = TELEMETRY_WINDOWS[window]
+    since = now - duration if duration is not None else None
+    if compare and since is None:
+        raise ValueError("Choose a bounded period to compare.")
+    previous_since = since - duration if compare else None
+    start = previous_since if compare else since
+    latest_day = now // DAY_MS
+    daily = {day: {"at": day * DAY_MS, "allowed": 0, "attention": 0}
+             for day in range(latest_day - 6, latest_day + 1)} if overview_activity else {}
+    metric_names = ("decisions", "tiers", "model", "scores", "latencies", "depths", "inference_times")
+    metrics = {key: Counter() for key in metric_names}
+    previous = {key: Counter() for key in metric_names} if compare else None
+    events = []
+    for row in db.execute(
+        "SELECT entry FROM audit WHERE (? IS NULL OR json_extract(entry,'$.at')>=?) ORDER BY seq DESC", (start, start),
+    ):
+        item = json.loads(row["entry"])
+        event, data = item["event"], item["data"]
+        if overview_activity and len(events) < 60:
+            events.append({key: value for key, value in item.items() if key != "data"} |
+                          {"data": {key: data[key] for key in ("status", "code", "attempt", "approval_id") if key in data}})
+        if event not in {"execute", "delegate"}:
+            continue
+        series = previous if compare and item["at"] < since else metrics
+        series["decisions"][event + " · " + data.get("status", "unknown")] += 1
+        day = daily.get(item["at"] // DAY_MS)
+        if day is not None:
+            day["allowed" if data.get("status") in {"issued", "allowed"} else "attention"] += 1
+        if "tier" in data:
+            series["tiers"][data["tier"]] += 1
+        assessment = data.get("assessment")
+        if assessment:
+            series["model"][assessment["status"]] += 1
+            if assessment.get("source") == "cache":
+                series["model"]["cache hits"] += 1
+            elif "elapsed_ms" in assessment:
+                elapsed = assessment["elapsed_ms"]
+                series["inference_times"]["Under 1 s" if elapsed < 1000 else "1–5 s" if elapsed < 5000 else "5 s or more"] += 1
+            score = assessment.get("risk_score")
+            if score is not None:
+                series["scores"][("0–24", "25–49", "50–74", "75–100")[min(score // 25, 3)]] += 1
+    for approval in db.execute("SELECT created,decided FROM approvals WHERE operator IS NOT NULL AND decided IS NOT NULL "
+                               "AND (? IS NULL OR decided>=?)", (start, start)):
+        elapsed = (approval["decided"] - approval["created"]) / 1000
+        series = previous if compare and approval["decided"] < since else metrics
+        series["latencies"]["Under 5 s" if elapsed < 5 else "5–30 s" if elapsed < 30 else "30 s or more"] += 1
+    for row in db.execute(
+        "SELECT json_extract(claims,'$.depth') AS depth, "
+        "CASE WHEN json_extract(claims,'$.iat')<? THEN 1 ELSE 0 END AS prior, COUNT(*) AS total "
+        "FROM identities WHERE (? IS NULL OR json_extract(claims,'$.iat')>=?) GROUP BY depth,prior",
+        (since if compare else None, start, start),
+    ):
+        series = previous if row["prior"] else metrics
+        series["depths"][str(row["depth"])] = row["total"]
+    report = {"window": window, "since": since, "metrics": metrics, "events": events, "activity": list(daily.values())}
+    if compare:
+        report["previous"] = {"since": previous_since, "until": since, "metrics": previous}
+    return report
 
 
 def overview(firewall):
@@ -40,52 +120,13 @@ def overview(firewall):
             "SELECT (SELECT COUNT(*) FROM workflow) AS runs,(SELECT COUNT(*) FROM identities) AS identities,"
             "(SELECT COUNT(*) FROM approvals WHERE status='pending') AS pending"
         ).fetchone())
-        depths = {str(row["depth"]): row["total"] for row in db.execute(
-            "SELECT json_extract(claims,'$.depth') AS depth,COUNT(*) AS total FROM identities GROUP BY depth"
-        )}
-        decisions = Counter()
-        tiers = Counter()
-        model = Counter()
-        scores = Counter()
-        latencies = Counter()
-        inference_times = Counter()
-        events = []
-        latest_day = now_ms() // DAY_MS
-        daily = {day: {"at": day * DAY_MS, "allowed": 0, "attention": 0} for day in range(latest_day - 6, latest_day + 1)}
-        for entry in db.execute("SELECT entry FROM audit ORDER BY seq DESC"):
-            item = json.loads(entry["entry"])
-            event, data = item["event"], item["data"]
-            if len(events) < 60:
-                events.append({key: value for key, value in item.items() if key != "data"} |
-                              {"data": {key: data[key] for key in ("status", "code", "attempt", "approval_id") if key in data}})
-            if event in {"execute", "delegate"}:
-                decisions[event + " · " + data.get("status", "unknown")] += 1
-                day = daily.get(item["at"] // DAY_MS)
-                if day is not None:
-                    day["allowed" if data.get("status") in {"issued", "allowed"} else "attention"] += 1
-                if "tier" in data:
-                    tiers[data["tier"]] += 1
-                if data.get("assessment"):
-                    assessment = data["assessment"]
-                    model[assessment["status"]] += 1
-                    if assessment.get("source") == "cache":
-                        model["cache hits"] += 1
-                    elif "elapsed_ms" in assessment:
-                        duration = assessment["elapsed_ms"]
-                        inference_times["Under 1 s" if duration < 1000 else "1–5 s" if duration < 5000 else "5 s or more"] += 1
-                    score = assessment.get("risk_score")
-                    if score is not None:
-                        scores[("0–24", "25–49", "50–74", "75–100")[min(score // 25, 3)]] += 1
-        for approval in db.execute("SELECT created,decided FROM approvals WHERE operator IS NOT NULL AND decided IS NOT NULL"):
-            elapsed = (approval["decided"] - approval["created"]) / 1000
-            latencies["Under 5 s" if elapsed < 5 else "5–30 s" if elapsed < 30 else "30 s or more"] += 1
+        stats = telemetry(db, overview_activity=True)
     with firewall.state.transaction(check_audit=False) as db:
         audit = firewall.state.inspect_audit(db)
-    return {"identities": identities, "approvals": approvals, "effective": effective, "events": events,
-            "runs": runs, "totals": totals, "activity": list(daily.values()),
+    return {"identities": identities, "approvals": approvals, "effective": effective, "events": stats["events"],
+            "runs": runs, "totals": totals, "activity": stats["activity"],
             "integrity": audit, "model": firewall.model.provenance if firewall.model else None,
-            "metrics": {"decisions": decisions, "tiers": tiers, "model": model, "scores": scores, "latencies": latencies,
-                        "depths": depths, "inference_times": inference_times}}
+            "metrics": stats["metrics"]}
 
 
 def runtime_report(firewall, db):
@@ -96,6 +137,8 @@ def runtime_report(firewall, db):
     process = model.process if model else None
     return {
         "model": model.provenance if model else None, "running": process is not None and process.poll() is None,
+        "setup": firewall.model_setup or {"status": "configured" if model else "needs_setup", "checks": []},
+        "can_rescan": model is None and firewall.model_loader is not None,
         "last_probe": json.loads(row["entry"]) if row else None,
         "policy": {"id": firewall.policy_id, "depth": firewall.max_depth, "ttl_ms": firewall.max_ttl,
                    "approval_ttl_ms": firewall.approval_ttl, "workflow_capabilities": firewall.max_capabilities,
@@ -109,7 +152,7 @@ def runtime_report(firewall, db):
 
 
 def server_for(firewall, port=0):
-    credential = secrets.token_urlsafe(32)
+    credential = firewall.state.operator_access()
     local_operator = firewall.state.local_operator()
     diagnostic_lock = threading.Lock()
 
@@ -147,7 +190,14 @@ def server_for(firewall, port=0):
             return self.headers.get("Host") == f"127.0.0.1:{self.server.server_port}"
 
         def authorized(self):
-            return hmac.compare_digest(self.headers.get("Authorization", "").encode(), ("Bearer " + credential).encode())
+            supplied = self.headers.get("Authorization", "")
+            if not supplied.startswith("Bearer ") or len(supplied) != 50:
+                return False
+            try:
+                expected = firewall.state.read_operator_access()
+            except (OSError, ValueError):
+                return False
+            return hmac.compare_digest(supplied[7:].encode(), expected.encode())
 
         def do_GET(self):
             url = urlsplit(self.path)
@@ -166,27 +216,56 @@ def server_for(firewall, port=0):
                             result = firewall.state.inspect_audit(db)
                         self.reply(result, 200 if result["valid"] else 409)
                     else:
-                        query = parse_qs(url.query, strict_parsing=True, max_num_fields=6)
+                        query = parse_qs(url.query, strict_parsing=True, max_num_fields=10)
                         if any(len(values) != 1 for values in query.values()):
                             raise ValueError("Repeated filter")
                         with firewall.state.transaction() as db:
                             if path == "/api/workflow":
                                 result = workflow_report(db, query["workflow"][0], query["run"][0])
+                            elif path == "/api/workflow/evidence":
+                                result = workflow_evidence(firewall.state, db, query["workflow"][0], query["run"][0])
+                            elif path == "/api/workflow/compare":
+                                result = compare_workflows(db, *(query[field][0] for field in
+                                                           ("left_workflow", "left_run", "right_workflow", "right_run")))
                             elif path == "/api/runtime":
                                 result = runtime_report(firewall, db)
+                            elif path == "/api/telemetry":
+                                comparison = query.get("compare", [None])[0]
+                                if comparison not in (None, "1"):
+                                    raise ValueError("Invalid comparison")
+                                result = telemetry(db, query.get("window", ["all"])[0], compare=comparison == "1")
+                            elif path == "/api/audit/event":
+                                sequence = positive_int(int(query["sequence"][0]), "sequence", 2**63 - 1)
+                                result = audit_event(db, sequence)
+                                if result is None:
+                                    self.reply({"error": "This audit event does not exist."}, 404)
+                                    return
+                            elif path == "/api/policy/export":
+                                result = {"policy_id": firewall.policy_id, "policy": json.loads(firewall.policy_document)}
                             else:
                                 limit = positive_int(int(query.get("limit", ["60"])[0]), "page size", 200)
                                 before = positive_int(int(query.get("before", [str(2**63 - 1)])[0]), "cursor", 2**63 - 1)
                                 if path == "/api/audit":
                                     result = audit_page(db, before, limit, query.get("event", [None])[0],
-                                                        query.get("status", [None])[0], query.get("search", [None])[0])
+                                                        query.get("status", [None])[0], query.get("search", [None])[0],
+                                                        since=int(query["since"][0]) if "since" in query else None,
+                                                        until=int(query["until"][0]) if "until" in query else None,
+                                                        operator=query.get("operator", [None])[0],
+                                                        workflow=query.get("workflow", [None])[0],
+                                                        run=query.get("run", [None])[0])
                                 elif path == "/api/workflows":
                                     firewall.expire_approvals(db, now_ms())
+                                    watched = query.get("watched", [None])[0]
+                                    if watched not in (None, "1"):
+                                        raise ValueError("Invalid watchlist filter.")
                                     result = workflow_directory(db, before, limit, query.get("state", [None])[0],
-                                                                query.get("search", [None])[0])
+                                                                query.get("search", [None])[0], watched_only=watched == "1")
                                 else:
                                     firewall.expire_approvals(db, now_ms())
-                                    result = approval_page(firewall, db, query.get("status", [None])[0], before, limit)
+                                    result = approval_page(firewall, db, query.get("status", [None])[0], before, limit,
+                                                           tier=query.get("tier", [None])[0], workflow=query.get("workflow", [None])[0],
+                                                           readiness=query.get("readiness", [None])[0],
+                                                           due_minutes=int(query["due"][0]) if "due" in query else None)
                         self.reply(result)
                 except Refusal as error:
                     self.reply(error.payload, 409)
@@ -213,7 +292,11 @@ def server_for(firewall, port=0):
                 return
             try:
                 size = int(self.headers.get("Content-Length", "0"))
-                if not 0 < size <= BODY_LIMIT:
+                body_limit = EVIDENCE_LIMIT if path == "/api/workflow/evidence/verify" else BODY_LIMIT
+                if size > body_limit and path == "/api/workflow/evidence/verify":
+                    self.reply({"error": "The JSON file or request exceeds the upload limit."}, 413)
+                    return
+                if not 0 < size <= body_limit:
                     raise ValueError("Body size")
                 body = json.loads(self.rfile.read(size))
                 if not isinstance(body, dict):
@@ -231,16 +314,28 @@ def server_for(firewall, port=0):
                     result = firewall.decide_approval(action["id"], action["decision"], action["operator"])
                 elif path == "/api/workflow/control":
                     result = firewall.set_workflow_state(**operator_payload(body, {"workflow", "run", "state", "reason"}))
+                elif path == "/api/workflow/note":
+                    result = firewall.add_workflow_note(**operator_payload(body, {"workflow", "run", "note"}))
+                elif path == "/api/workflow/watch":
+                    result = firewall.set_workflow_watch(**operator_payload(body, {"workflow", "run", "watched"}))
+                elif path == "/api/workflow/evidence/verify":
+                    with firewall.state.transaction(check_audit=False) as db:
+                        result = verify_workflow_evidence(firewall.state, db, body)
+                elif path == "/api/policy/preview":
+                    fields = {"workflow", "run", "identity_id", "target", "verb", "params", "intent"}
+                    if set(body) not in (fields, fields | {"untrusted"}):
+                        raise ValueError("Invalid policy preview request.")
+                    result = firewall.preview(**body)
                 elif path == "/api/identity/revoke":
                     result = firewall.revoke(**operator_payload(body, {"token_id", "reason", "confirmation"}))
-                elif path == "/api/runtime/probe":
+                elif path in {"/api/runtime/probe", "/api/runtime/discover"}:
                     if body:
-                        raise ValueError("The diagnostic uses a fixed local prompt.")
+                        raise ValueError("The runtime action takes no parameters.")
                     if not diagnostic_lock.acquire(blocking=False):
-                        self.reply({"error": "A model diagnostic is already running."}, 409)
+                        self.reply({"error": "A model operation is already running."}, 409)
                         return
                     try:
-                        result = firewall.probe_model()
+                        result = firewall.probe_model() if path.endswith("/probe") else firewall.discover_model()
                     finally:
                         diagnostic_lock.release()
                 elif path == "/api/scenario" and body.get("case") in CASES:
@@ -253,15 +348,38 @@ def server_for(firewall, port=0):
                 self.reply(result)
             except Refusal as error:
                 self.reply(error.payload, 400)
-            except (TypeError, ValueError, KeyError):
+            except (TypeError, ValueError, KeyError, RecursionError):
                 self.reply({"error": "Invalid request parameters."}, 400)
 
-    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    server = DashboardServer(("127.0.0.1", port), Handler)
     return server, credential
 
 
-def serve(firewall, port):
-    server, credential = server_for(firewall, port)
+def serve(firewall, port, *, open_browser=False):
+    try:
+        server, credential = server_for(firewall, firewall.state.dashboard_port() if port is None else port)
+    except OSError as error:
+        occupied = error.errno == errno.EADDRINUSE or getattr(error, "winerror", None) in {10013, 10048}
+        if port is not None or not occupied:
+            raise
+        server, credential = server_for(firewall)
     with server:
-        print(f"Dashboard http://127.0.0.1:{server.server_port}/#{credential}", flush=True)
+        firewall.state.dashboard_port(server.server_port)
+        url = operator_url(server.server_port, credential)
+        print(f"Dashboard {url}", flush=True)
+        if open_browser:
+            threading.Thread(target=open_dashboard, args=(url,), daemon=True).start()
         server.serve_forever()
+
+
+def operator_url(port, credential):
+    return f"http://127.0.0.1:{port}/#{credential}"
+
+
+def open_dashboard(url):
+    try:
+        opened = webbrowser.open(url, new=2)
+    except (OSError, webbrowser.Error):
+        opened = False
+    if not opened:
+        print("Open the dashboard link in your browser.", file=sys.stderr, flush=True)

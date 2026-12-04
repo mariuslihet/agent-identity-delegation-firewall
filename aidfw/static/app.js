@@ -7,15 +7,31 @@ const make = (tag, text, className) => {
   if (className) node.className = className;
   return node;
 };
-const names = {overview: "Overview", workflows: "Workflows", approvals: "Approvals", scenarios: "Scenario lab",
+const names = {overview: "Overview", workflows: "Workflows", approvals: "Approvals", scenarios: "Scenario lab", "policy-lab": "Policy lab",
   audit: "Audit ledger", telemetry: "Telemetry", runtime: "Runtime & policy"};
 const fragment = location.hash.slice(1);
 const credentialFormat = /^[A-Za-z0-9_-]{43}$/;
+const identifierFormat = /^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}$/;
+const accessStorageKey = "aidfw-operator";
+function savedAccess() {
+  try {
+    return localStorage.getItem(accessStorageKey) || sessionStorage.getItem(accessStorageKey);
+  } catch {
+    return sessionStorage.getItem(accessStorageKey);
+  }
+}
+function rememberAccess(value) {
+  sessionStorage.setItem(accessStorageKey, value);
+  try {
+    localStorage.setItem(accessStorageKey, value);
+  } catch {
+    // Keep the current browser session usable if persistent storage is blocked.
+  }
+}
 if (credentialFormat.test(fragment)) {
-  sessionStorage.setItem("aidfw-operator", fragment);
   history.replaceState(null, "", "/");
 }
-let credential = sessionStorage.getItem("aidfw-operator");
+let credential = credentialFormat.test(fragment) ? fragment : savedAccess();
 const pretty = (body) => JSON.stringify(body, null, 2);
 const readable = (value) => String(value ?? "recorded").replaceAll("_", " ");
 const date = (time) => time == null ? "—" : new Date(time).toLocaleString(undefined, {dateStyle: "medium", timeStyle: "short"});
@@ -25,20 +41,21 @@ let snapshot;
 let selectedRun = sessionStorage.getItem("aidfw-workflow") || "";
 let chainRequest = 0;
 let workflowControl;
+let workflowIdentities = [];
+let auditScope = "";
+let auditSequence = "";
 let continuation;
 let nextWorkflow, nextApproval, nextAudit;
-let listVersions = {workflows: 0, approvals: 0, audit: 0};
+const listVersions = {workflows: 0, approvals: 0, audit: 0, telemetry: 0};
 let auditEvents = [];
+let previewVersion = 0;
 
 function message(value) {
   byId("status").textContent = value;
 }
 
-function tag(value) {
-  const styles = {active: "good", allowed: "good", issued: "good", approved: "good", ok: "good",
-    paused: "warn", pending: "warn", approval_required: "warn", fallback: "warn", retiring: "warn",
-    denied: "bad", revoked: "bad", critical: "bad", high: "warn", low: "good"};
-  return make("span", readable(value), "tag " + (styles[value] || "neutral"));
+function stateText(value) {
+  return make("span", readable(value), "state-text");
 }
 
 function empty(text) {
@@ -62,11 +79,11 @@ function cells(...values) {
   return row;
 }
 
-async function request(path, body) {
+async function request(path, body, {encoded = false} = {}) {
   const headers = {Authorization: "Bearer " + credential};
   if (body !== undefined) headers["Content-Type"] = "application/json";
   const response = await fetch(path, {method: body === undefined ? "GET" : "POST", headers,
-    body: body === undefined ? undefined : JSON.stringify(body)});
+    body: encoded ? body : JSON.stringify(body)});
   const result = await response.json();
   if (!response.ok) {
     const error = new Error(result.error || result.constraint || (result.code ? readable(result.code) : "Dashboard request failed."));
@@ -76,17 +93,15 @@ async function request(path, body) {
   return result;
 }
 
-function connection(label, state) {
-  const node = byId("connection");
-  node.className = "tag " + state;
-  node.replaceChildren(make("i"), document.createTextNode(label));
+function connection(label) {
+  byId("connection").textContent = label;
 }
 
 function reportError(error) {
   if (error.status === 401) {
     byId("access-panel").hidden = false;
     for (const section of document.querySelectorAll("[data-screen]")) section.hidden = true;
-    connection("Access required", "warn");
+    connection("Access required");
   }
   message(error instanceof TypeError ? "Couldn’t reach the local service. Refresh to retry." : error.message);
 }
@@ -121,15 +136,53 @@ function showView(view, focus = false) {
   }
 }
 
-function setWorkflow(workflow, run, focus = true) {
+function workflowFragment(workflow, run, watchedOnly = false) {
+  const query = new URLSearchParams({workflow, run});
+  if (watchedOnly) query.set("watch", "1");
+  return "#workflows?" + query;
+}
+
+function auditFragment(scope, sequence) {
+  const query = new URLSearchParams(scope);
+  if (sequence) query.set("sequence", sequence);
+  return "#audit" + (query.size ? "?" + query : "");
+}
+
+function route(fragment) {
+  const [view, query = ""] = fragment.split("?", 2);
+  if (!Object.hasOwn(names, view)) return null;
+  if (view === "workflows") {
+    const filters = new URLSearchParams(query);
+    const workflow = filters.get("workflow"), run = filters.get("run");
+    byId("workflow-watched-only").checked = filters.get("watch") === "1";
+    if (workflow && run && identifierFormat.test(workflow) && identifierFormat.test(run)) {
+      selectedRun = workflow + "/" + run;
+      sessionStorage.setItem("aidfw-workflow", selectedRun);
+    }
+  }
+  if (view === "audit") {
+    const filters = new URLSearchParams(query);
+    const workflow = filters.get("workflow"), run = filters.get("run");
+    const scope = workflow && run && identifierFormat.test(workflow) && identifierFormat.test(run)
+      ? new URLSearchParams({workflow, run}).toString() : "";
+    if (scope !== auditScope) byId("audit-filter").reset();
+    auditScope = scope;
+    const sequence = filters.get("sequence");
+    auditSequence = sequence && /^[1-9][0-9]{0,18}$/.test(sequence) ? sequence : "";
+  }
+  return view;
+}
+
+function setWorkflow(workflow, run) {
   selectedRun = workflow + "/" + run;
   sessionStorage.setItem("aidfw-workflow", selectedRun);
   if (activeView === "workflows") {
+    history.replaceState(null, "", workflowFragment(workflow, run, byId("workflow-watched-only").checked));
     void act(null, showChain);
+    byId("workflow-label").scrollIntoView({block: "nearest"});
   } else {
-    location.hash = "workflows";
+    location.hash = workflowFragment(workflow, run);
   }
-  if (focus && activeView === "workflows") byId("workflow-label").scrollIntoView({block: "nearest"});
 }
 
 function workflowRow(item, includeDate) {
@@ -139,8 +192,8 @@ function workflowRow(item, includeDate) {
   link.dataset.run = item.workflow + "/" + item.run;
   link.setAttribute("aria-pressed", String(link.dataset.run === selectedRun));
   link.addEventListener("click", () => setWorkflow(item.workflow, item.run));
-  title.append(link, make("small", item.run.slice(0, 12), "table-id"));
-  const data = [title, tag(item.state), count.format(item.identities), count.format(item.pending)];
+  title.append(link, make("small", (item.watched ? "Watched · " : "") + item.run.slice(0, 12), "table-id"));
+  const data = [title, stateText(item.state), count.format(item.identities), count.format(item.pending)];
   if (includeDate) data.push(date(item.created));
   return cells(...data);
 }
@@ -199,8 +252,6 @@ function showOverview() {
   byId("runs").textContent = paused ? count.format(paused) + " paused in recent runs" : "Stored locally";
   byId("identities").textContent = count.format(totals.identities);
   byId("pending").textContent = count.format(totals.pending);
-  byId("nav-pending").textContent = totals.pending;
-  byId("nav-pending").hidden = !totals.pending;
   byId("overview-workflows").replaceChildren(...runs.slice(0, 5).map((item) => workflowRow(item, false)));
   byId("overview-workflows-empty").hidden = Boolean(runs.length);
   const inbox = approvals.filter((item) => item.status === "pending").slice(0, 5).map((item) => {
@@ -209,7 +260,7 @@ function showOverview() {
     const title = make("div");
     title.append(make("strong", target ? readable(target.action) + " · " + target.resource : "Approval request"),
       make("small", "Expires " + date(item.expires)));
-    row.append(title, tag(item.snapshot?.tier || "pending"));
+    row.append(title, stateText(item.snapshot?.tier || "pending"));
     return row;
   });
   byId("overview-approvals").replaceChildren(...(inbox.length ? inbox : [empty("No pending approvals.")]));
@@ -218,7 +269,7 @@ function showOverview() {
     const row = make("li", undefined, "feed-item");
     const title = make("div");
     title.append(make("strong", readable(event.event)), make("small", date(event.at) + " · #" + event.seq));
-    row.append(title, tag(event.data.status || "recorded"));
+    row.append(title, stateText(event.data.status || "recorded"));
     return row;
   });
   if (!feed.length) feed.push(make("li", "No signed events.", "empty panel-empty"));
@@ -232,6 +283,7 @@ async function loadWorkflows(before) {
   const state = byId("workflow-filter-state").value, search = byId("workflow-search").value.trim();
   if (state) query.set("state", state);
   if (search) query.set("search", search);
+  if (byId("workflow-watched-only").checked) query.set("watched", "1");
   if (before) query.set("before", before);
   const report = await request("/api/workflows?" + query);
   if (version !== listVersions.workflows) return;
@@ -258,6 +310,36 @@ function scopeList(scopes) {
   return scopes.length ? list : empty("No effective permissions.");
 }
 
+function showIdentityLifecycle() {
+  const selected = byId("identity-state").value, now = Date.now();
+  const ordered = workflowIdentities.slice().sort((left, right) => left.exp - right.exp);
+  const rows = [];
+  for (const identity of ordered) {
+    let state, label;
+    if (identity.revoked != null || identity.revocation_inherited) {
+      state = "revoked";
+      label = identity.revoked != null ? "Revoked directly" : "Revoked through ancestor";
+    } else if (identity.exp <= now) {
+      state = "expired";
+      label = "Expired";
+    } else if (identity.exp - now <= 300000) {
+      state = "soon";
+      label = "Expires soon";
+    } else {
+      state = "active";
+      label = "Active";
+    }
+    if (!selected || selected === state) {
+      const agent = make("div");
+      agent.append(make("strong", identity.agent), make("small", identity.id));
+      rows.push(cells(agent, label, date(identity.exp)));
+    }
+  }
+  byId("identity-rows").replaceChildren(...rows);
+  byId("identity-table").hidden = !rows.length;
+  byId("identity-empty").hidden = Boolean(rows.length);
+}
+
 async function showChain() {
   const version = ++chainRequest;
   const [workflow, run] = selectedRun.split("/");
@@ -265,16 +347,27 @@ async function showChain() {
   if (version !== chainRequest) return;
   const entries = report?.identities || [];
   const control = report?.control;
-  workflowControl = control && {workflow, run, state: control.state};
+  if (workflowControl?.run !== run || workflowControl?.workflow !== workflow) {
+    byId("workflow-note").value = "";
+    byId("identity-state").value = "";
+  }
+  workflowControl = control && {workflow, run, state: control.state, watched: report.watched};
+  workflowIdentities = entries;
+  byId("identity-lifecycle").hidden = !control;
+  showIdentityLifecycle();
+  byId("workflow-audit").href = auditFragment(new URLSearchParams({workflow, run}));
+  byId("workflow-evidence").hidden = !control;
+  byId("workflow-notes-panel").hidden = !control;
+  byId("workflow-shortcuts").hidden = !control;
+  byId("workflow-link-fallback").hidden = true;
+  byId("watch-workflow").setAttribute("aria-pressed", String(Boolean(report?.watched)));
+  byId("watch-workflow").textContent = report?.watched ? "Remove from watchlist" : "Watch workflow";
   byId("workflow").replaceChildren(...(selectedRun ? [new Option(workflow, selectedRun)] : []));
   byId("workflow-control").hidden = !control;
   byId("workflow-label").textContent = control ? workflow + " · " + run : "Select a workflow to inspect.";
-  byId("workflow-tag").hidden = !control;
-  if (control) {
-    const badge = tag(control.state);
-    byId("workflow-tag").className = badge.className;
-    byId("workflow-tag").textContent = badge.textContent;
-  }
+  const workflowState = byId("workflow-state-text");
+  workflowState.hidden = !control;
+  workflowState.textContent = control ? readable(control.state) : "";
   byId("workflow-state").textContent = control?.operator ? readable(control.state) + " · " + control.operator + " · " + control.reason : "Select a workflow first.";
   if (control && !control.operator) byId("workflow-state").textContent = "This workflow is active.";
   byId("change-workflow-state").textContent = control?.state === "paused" ? "Resume workflow" : "Pause workflow";
@@ -291,10 +384,10 @@ async function showChain() {
       const row = make("li");
       const headline = make("div", undefined, "identity-line");
       headline.append(make("strong", entry.agent), make("small", entry.role + " · hop " + entry.depth));
-      if (entry.revoked) headline.append(tag("revoked"));
-      else if (entry.revocation_inherited) headline.append(tag("ancestor_revoked"));
-      else if (entry.exp <= Date.now()) headline.append(tag("expired"));
-      if (entry.provenance_marked) headline.append(tag("untrusted"));
+      if (entry.revoked) headline.append(stateText("revoked"));
+      else if (entry.revocation_inherited) headline.append(stateText("ancestor_revoked"));
+      else if (entry.exp <= Date.now()) headline.append(stateText("expired"));
+      if (entry.provenance_marked) headline.append(stateText("untrusted"));
       row.append(headline, detail("Scope and attenuation", {
         identity: entry.id, instance: entry.instance, session: entry.session_id,
         expires: date(entry.exp), scopes: entry.scopes, attenuation: entry.attenuation,
@@ -313,6 +406,17 @@ async function showChain() {
     detail([readable(entry.event), entry.data.requested_scope?.resource || entry.data.identity?.agent,
       readable(entry.data.code || entry.data.status)].filter(Boolean).join(" · "), entry.data));
   byId("workflow-decisions").replaceChildren(...(decisions.length ? decisions : [empty("No decisions recorded for this run.")]));
+  if (report?.operations_truncated) byId("workflow-decisions").append(empty("Showing the latest 200 decisions. Open the audit ledger for earlier events."));
+  const notes = (report?.notes || []).map((entry) => {
+    const row = make("li", undefined, "feed-item");
+    const content = make("div");
+    content.append(make("strong", entry.note), make("small", entry.operator + " · " + date(entry.at) + " · #" + entry.seq));
+    row.append(content);
+    return row;
+  });
+  if (!notes.length) notes.push(make("li", "No notes yet.", "empty panel-empty"));
+  if (report?.notes_truncated) notes.push(make("li", "Showing the latest 100 notes. Open the audit ledger for earlier notes.", "empty panel-empty"));
+  byId("workflow-notes").replaceChildren(...notes);
 }
 
 async function showApprovals(before) {
@@ -320,6 +424,10 @@ async function showApprovals(before) {
   const query = new URLSearchParams({limit: "30"});
   const status = byId("approval-status").value;
   if (status) query.set("status", status);
+  for (const filter of ["workflow", "tier", "readiness", "due"]) {
+    const value = byId("approval-" + filter).value.trim();
+    if (value) query.set(filter, value);
+  }
   if (before) query.set("before", before);
   const report = await request("/api/approvals?" + query);
   if (version !== listVersions.approvals) return;
@@ -331,7 +439,13 @@ async function showApprovals(before) {
     const target = item.snapshot?.requested_scope;
     title.append(make("strong", target ? target.action + " " + target.resource : "Approval integrity needs review"),
       make("small", "Expires " + date(item.expires) + " · " + (item.snapshot?.tier || "unverified") + " impact"));
-    head.append(title, tag(item.status));
+    if (item.snapshot?.binding) {
+      const {workflow, run} = item.snapshot.binding;
+      const link = make("a", "Open workflow");
+      link.href = workflowFragment(workflow, run);
+      title.append(link);
+    }
+    head.append(title, stateText(item.status));
     row.append(head);
     if (item.review_state === "paused" || item.review_state === "stale") {
       row.append(make("small", item.review_state === "paused" ? "Workflow paused" : "Workflow state changed. Request fresh approval."));
@@ -363,10 +477,43 @@ async function showApprovals(before) {
 
 async function loadAudit(before) {
   const version = ++listVersions.audit;
-  const query = new URLSearchParams({limit: "30"});
-  for (const name of ["event", "status", "search"]) {
+  const scope = auditScope, sequence = auditSequence;
+  const query = new URLSearchParams(scope);
+  byId("audit-entry").hidden = !sequence;
+  byId("audit-directory").hidden = Boolean(sequence);
+  if (sequence) {
+    byId("audit-entry-title").textContent = "Event #" + sequence;
+    byId("audit-entry-time").textContent = "";
+    byId("audit-entry-back").href = auditFragment(scope);
+    const body = byId("audit-entry-payload");
+    body.replaceChildren(empty("Loading audit event…"));
+    try {
+      const event = await request("/api/audit/event?" + new URLSearchParams({sequence}));
+      if (version !== listVersions.audit) return;
+      byId("audit-entry-title").textContent = "Event #" + sequence + " · " + readable(event.event);
+      byId("audit-entry-time").textContent = date(event.at);
+      body.replaceChildren(make("pre", pretty(event)));
+    } catch (error) {
+      if (version !== listVersions.audit) return;
+      body.replaceChildren(empty(error.message));
+      if (error.status !== 404) throw error;
+    }
+    return;
+  }
+  byId("audit-run-scope").hidden = !scope;
+  byId("audit-run-label").textContent = scope ? query.get("workflow") + " · " + query.get("run") : "";
+  query.set("limit", "30");
+  for (const name of ["event", "status", "search", "operator"]) {
     const value = byId("audit-" + name).value.trim();
     if (value) query.set(name, value);
+  }
+  const from = byId("audit-since").value, through = byId("audit-until").value;
+  if (from && through && from > through) throw new Error("From date must be on or before the through date.");
+  if (from) query.set("since", new Date(from + "T00:00:00").getTime());
+  if (through) {
+    const nextDay = new Date(through + "T00:00:00");
+    nextDay.setDate(nextDay.getDate() + 1);
+    query.set("until", nextDay.getTime());
   }
   if (before) query.set("before", before);
   const report = await request("/api/audit?" + query);
@@ -376,23 +523,45 @@ async function loadAudit(before) {
     byId("events").replaceChildren();
   }
   auditEvents.push(...report.events);
-  byId("events").append(...report.events.map((entry) => cells("#" + entry.seq, date(entry.at), readable(entry.event),
-    detail(readable(entry.data.code || entry.data.status), entry))));
+  byId("events").append(...report.events.map((entry) => {
+    const link = make("a", "#" + entry.seq);
+    link.href = auditFragment(scope, entry.seq);
+    link.setAttribute("aria-label", "Open audit event " + entry.seq);
+    return cells(link, date(entry.at), readable(entry.event), detail(readable(entry.data.code || entry.data.status), entry));
+  }));
   nextAudit = report.next_before;
   byId("older-audit").hidden = !nextAudit;
   byId("audit-empty").hidden = Boolean(auditEvents.length);
   byId("export-audit").disabled = !auditEvents.length;
 }
 
-function showCharts() {
+async function loadTelemetry() {
+  const version = ++listVersions.telemetry;
+  const window = byId("telemetry-window").value, compare = byId("telemetry-compare");
+  compare.disabled = window === "all";
+  if (compare.disabled) compare.checked = false;
+  const query = new URLSearchParams({window});
+  if (compare.checked) query.set("compare", "1");
+  const report = await request("/api/telemetry?" + query);
+  if (version === listVersions.telemetry) {
+    const range = byId("telemetry-range");
+    range.hidden = !report.previous;
+    range.textContent = report.previous ? "Preceding period: " + date(report.previous.since) + " to " + date(report.previous.until) : "";
+    showCharts(report.metrics, report.previous?.metrics);
+  }
+}
+
+function showCharts(metrics, previous) {
   const titles = {decisions: "Policy decisions", tiers: "Risk tiers", scores: "Model risk scores", model: "Inference outcomes",
     latencies: "Approval latency", depths: "Delegation depth", inference_times: "Inference duration"};
   byId("charts").replaceChildren(...Object.entries(titles).map(([key, title]) => {
     const box = make("article", undefined, "card metric");
     box.append(make("h2", title));
-    const entries = Object.entries(snapshot?.metrics[key] || {});
-    const maximum = Math.max(1, ...entries.map(([, value]) => value));
-    for (const [label, value] of entries) {
+    const current = metrics[key], preceding = previous?.[key];
+    const labels = new Set([...Object.keys(current), ...Object.keys(preceding || {})]);
+    const maximum = Math.max(1, ...Object.values(current));
+    for (const label of labels) {
+      const value = current[label] || 0;
       const row = make("div", undefined, "bar");
       const meter = make("meter");
       meter.min = 0;
@@ -400,9 +569,14 @@ function showCharts() {
       meter.value = value;
       meter.setAttribute("aria-label", readable(label));
       row.append(make("span", readable(label)), make("strong", count.format(value)), meter);
+      if (preceding) {
+        const earlier = preceding[label] || 0, change = value - earlier;
+        const difference = change > 0 ? "+" + count.format(change) : count.format(change);
+        row.append(make("small", "Previous " + count.format(earlier) + " · Change " + difference, "metric-comparison"));
+      }
       box.append(row);
     }
-    if (!entries.length) box.append(make("p", "No recorded data", "empty"));
+    if (!labels.size) box.append(make("p", "No recorded data", "empty"));
     return box;
   }));
 }
@@ -411,13 +585,114 @@ function facts(id, entries) {
   byId(id).replaceChildren(...entries.flatMap(([label, value]) => [make("dt", label), make("dd", value)]));
 }
 
+function updatePreviewFields() {
+  const verb = byId("preview-verb").value;
+  byId("preview-byte-field").hidden = verb !== "read";
+  byId("preview-bytes").disabled = verb !== "read";
+  byId("preview-content-field").hidden = !["write", "execute"].includes(verb);
+}
+
+async function loadPreviewIdentities() {
+  const version = ++previewVersion;
+  const [workflow, run] = byId("preview-run").value.split("/");
+  const select = byId("preview-identity"), previous = select.value;
+  const button = byId("preview-submit");
+  button.disabled = true;
+  select.replaceChildren();
+  if (!run) return;
+  const report = await request("/api/workflow?" + new URLSearchParams({workflow, run}));
+  if (version !== previewVersion) return;
+  select.replaceChildren(...report.identities.map((identity) => new Option(
+    identity.agent + " · " + identity.role + (identity.revoked || identity.revocation_inherited ? " · revoked" : identity.exp <= Date.now() ? " · expired" : ""),
+    identity.id,
+  )));
+  if ([...select.options].some((option) => option.value === previous)) select.value = previous;
+  button.disabled = !select.options.length;
+}
+
+async function loadPolicyLab() {
+  const items = snapshot?.runs.map(({workflow, run}) => ({
+    value: workflow + "/" + run, label: workflow + " · " + run.slice(0, 12),
+  })) || [];
+  if (selectedRun && !items.some(({value}) => value === selectedRun)) {
+    const [workflow, run] = selectedRun.split("/");
+    items.unshift({value: selectedRun, label: workflow + " · " + run.slice(0, 12)});
+  }
+  for (const [id, fallback] of [["preview-run", selectedRun || items[0]?.value], ["compare-baseline", items[0]?.value],
+    ["compare-candidate", items[1]?.value]]) {
+    const select = byId(id), previous = select.value;
+    select.replaceChildren(...items.map(({label, value}) => new Option(label, value)));
+    if (items.some(({value}) => value === previous)) select.value = previous;
+    else if (fallback) select.value = fallback;
+  }
+  byId("compare-submit").disabled = items.length < 2;
+  updatePreviewFields();
+  await loadPreviewIdentities();
+}
+
+function showPreview(result) {
+  const panel = byId("preview-result");
+  panel.replaceChildren(stateText(result.status));
+  if (result.constraint) {
+    panel.append(make("p", result.constraint), make("p", result.remediation, "empty"));
+  } else {
+    const explanation = {
+      approval_expected: "Known policy requires operator approval.",
+      model_review_needed: "Scope checks passed. A live request still needs a model assessment.",
+      eligible: "Known checks passed. A live request still needs valid credentials and a fresh nonce.",
+    };
+    panel.append(make("p", explanation[result.status]),
+      make("p", "Rule tier " + result.rule_tier + " · Minimum tier " + result.minimum_tier));
+  }
+  panel.append(detail("Evaluation details", result));
+}
+
+function showComparison(report) {
+  const panel = byId("compare-result");
+  const {baseline, candidate, scope_delta: delta} = report;
+  const table = make("table"), body = make("tbody");
+  table.setAttribute("aria-label", "Workflow comparison");
+  const headings = make("tr"), header = make("thead");
+  headings.append(...["Metric", baseline.workflow, candidate.workflow].map((name) => {
+    const cell = make("th", name);
+    cell.scope = "col";
+    return cell;
+  }));
+  header.append(headings);
+  body.append(cells("Run", baseline.run.slice(0, 12), candidate.run.slice(0, 12)));
+  for (const [label, key] of [["State", "state"], ["Identities", "identities"], ["Revoked identities", "revoked"],
+    ["Untrusted identities", "untrusted"], ["Effective capabilities", "capabilities"], ["Recent tool calls", "tool_calls"]]) {
+    body.append(cells(label, baseline[key], candidate[key]));
+  }
+  table.append(header, body);
+  const container = make("div", undefined, "table-wrap");
+  container.append(table);
+  const added = make("details"), removed = make("details");
+  added.append(make("summary", "Added capabilities · " + delta.added.length), scopeList(delta.added));
+  removed.append(make("summary", "Removed capabilities · " + delta.removed.length), scopeList(delta.removed));
+  panel.replaceChildren(container, make("p", delta.unchanged + " unchanged capabilities"), added, removed,
+    detail("Roles and recent decision counts", {
+      baseline: {roles: baseline.roles, decisions: baseline.decisions, truncated: baseline.operations_truncated},
+      candidate: {roles: candidate.roles, decisions: candidate.decisions, truncated: candidate.operations_truncated},
+    }));
+}
+
 async function showRuntime() {
   const report = await request("/api/runtime");
   const model = report.model;
+  const setup = report.setup;
+  const setupMessage = {detected: "Ollama and the pinned model were found. Run a diagnostic to verify inference.",
+    configured: "The local model is configured.", disabled: "This session is using conservative policy without model inference.",
+    needs_setup: "The dashboard is available. Model-based assessments need a compatible Ollama installation and the pinned weights."};
+  byId("setup-summary").textContent = setupMessage[setup.status];
+  facts("setup-checks", setup.checks.map((check) => {
+    const parts = [readable(check.status), check.version, check.origin, check.path].filter(Boolean);
+    if (check.status === "missing" || check.status === "incompatible") parts.push("Required " + check.required);
+    return [check.name, parts.join(" · ")];
+  }));
+  byId("rescan-model").hidden = !report.can_rescan;
   byId("model").textContent = model?.version || "No local model configured";
-  const marker = tag(model ? report.running ? "active" : "configured" : "unconfigured");
-  byId("model-indicator").className = marker.className;
-  byId("model-indicator").textContent = marker.textContent;
+  byId("model-indicator").textContent = readable(model ? report.running ? "active" : "configured" : "unconfigured");
   byId("model-probe").disabled = !model;
   facts("model-metadata", model ? [
     ["Engine", model.engine + " " + model.engine_version], ["Quantization", model.quantization],
@@ -437,12 +712,12 @@ async function showRuntime() {
     return wrap;
   }), detail("Blocked capability combinations", policy.blocked_combinations));
   byId("signing-keys").replaceChildren(...report.keys.map((key) => cells(make("code", key.id, "code"),
-    tag(key.retire_at == null ? "active" : key.retire_at > Date.now() ? "retiring" : "retired"),
+    stateText(key.retire_at == null ? "active" : key.retire_at > Date.now() ? "retiring" : "retired"),
     date(key.created), date(key.retire_at))));
   const probe = report.last_probe;
   if (probe) {
     const assessment = probe.data.assessment;
-    byId("model-diagnostic").replaceChildren(tag(probe.data.status),
+    byId("model-diagnostic").replaceChildren(stateText(probe.data.status),
       make("p", date(probe.at) + " · " + probe.data.elapsed_ms + " ms"),
       make("p", assessment.rationale || assessment.code), detail("Diagnostic details", assessment));
   } else {
@@ -459,7 +734,7 @@ function showScenario(result) {
   byId("scenario-output").textContent = pretty(display);
   byId("scenario-state").textContent = readable(result.status);
   const summary = byId("scenario-summary");
-  summary.replaceChildren(tag(result.status));
+  summary.replaceChildren(stateText(result.status));
   for (const operation of ["write", "read", "execute"]) {
     const item = result[operation];
     if (item) summary.append(make("p", readable(operation) + " · " + readable(item.code || item.status)));
@@ -487,7 +762,8 @@ async function loadView() {
     if (view === "workflows") await loadWorkflows();
     if (view === "approvals") await showApprovals();
     if (view === "audit") await loadAudit();
-    if (view === "telemetry") showCharts();
+    if (view === "policy-lab") await loadPolicyLab();
+    if (view === "telemetry") await loadTelemetry();
     if (view === "runtime") await showRuntime();
   } finally {
     section.setAttribute("aria-busy", "false");
@@ -499,19 +775,31 @@ async function refresh() {
     reportError(Object.assign(new Error("Open the local server’s operator link."), {status: 401}));
     return;
   }
-  connection("Syncing", "neutral");
+  connection("Syncing");
+  let authenticating = credential;
+  let data;
   try {
-    snapshot = await request("/api/overview");
+    try {
+      data = await request("/api/overview");
+    } catch (error) {
+      const saved = savedAccess();
+      if (credential !== authenticating) return;
+      if (error.status !== 401 || !saved || saved === authenticating) throw error;
+      credential = saved;
+      authenticating = saved;
+      data = await request("/api/overview");
+    }
   } catch (error) {
-    connection("Needs attention", "warn");
+    if (credential !== authenticating) return;
+    connection("Needs attention");
     throw error;
   }
+  if (credential !== authenticating) return;
+  snapshot = data;
   byId("access-panel").hidden = true;
+  rememberAccess(authenticating);
   showView(activeView || "overview");
-  connection(snapshot.integrity.valid ? "Local online" : "Audit review", snapshot.integrity.valid ? "good" : "warn");
-  const pending = byId("nav-pending");
-  pending.textContent = snapshot.totals.pending;
-  pending.hidden = !snapshot.totals.pending;
+  connection(snapshot.integrity.valid ? "Local online" : "Audit review");
   byId("operator").value = snapshot.operator?.id || "";
   byId("copy-operator").disabled = !snapshot.operator?.id;
   await loadView();
@@ -521,16 +809,29 @@ window.addEventListener("hashchange", () => {
   const next = location.hash.slice(1);
   if (credentialFormat.test(next)) {
     credential = next;
-    sessionStorage.setItem("aidfw-operator", credential);
     history.replaceState(null, "", "/");
     showView("overview");
     void act(null, refresh);
     return;
   }
-  if (next === "main" || !Object.hasOwn(names, next)) return;
+  if (next === "main") return;
   if (!credential || !byId("access-panel").hidden) return;
-  showView(next, true);
+  const view = route(next);
+  if (!view) return;
+  showView(view, true);
   void act(null, loadView);
+});
+window.addEventListener("storage", (event) => {
+  if (event.key !== accessStorageKey) return;
+  if (event.newValue) {
+    credential = event.newValue;
+    void act(null, refresh);
+  } else {
+    credential = null;
+    continuation = null;
+    sessionStorage.removeItem(accessStorageKey);
+    reportError(Object.assign(new Error("Signed out. Open your saved operator link to reconnect."), {status: 401}));
+  }
 });
 window.addEventListener("resize", paintChart);
 byId("nav-toggle").addEventListener("click", (event) => {
@@ -548,6 +849,16 @@ byId("copy-operator").addEventListener("click", async () => {
     field.select();
     message("Operator ID selected. Use your keyboard’s copy command.");
   }
+});
+byId("forget-access").addEventListener("click", () => {
+  sessionStorage.removeItem(accessStorageKey);
+  try {
+    localStorage.removeItem(accessStorageKey);
+  } catch {
+    // Session storage is already cleared.
+  }
+  history.replaceState(null, "", "/");
+  location.reload();
 });
 byId("workflow-filter").addEventListener("submit", (event) => {
   event.preventDefault();
@@ -578,7 +889,98 @@ byId("revoke-identity").addEventListener("submit", (event) => {
     await refresh();
   });
 });
+byId("workflow-note-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const field = byId("workflow-note"), note = field.value.trim();
+  if (!workflowControl || !note) return;
+  const {workflow, run} = workflowControl;
+  if (selectedRun !== workflow + "/" + run) return;
+  void act(event.submitter, async () => {
+    const result = await request("/api/workflow/note", {workflow, run, note});
+    message(result.constraint || "Note saved to the signed audit ledger.");
+    if (result.status === "recorded" && selectedRun === workflow + "/" + run) field.value = "";
+    await refresh();
+  });
+});
+byId("workflow-evidence").addEventListener("click", (event) => {
+  if (!workflowControl) return;
+  const {workflow, run} = workflowControl;
+  if (selectedRun !== workflow + "/" + run) return;
+  void act(event.currentTarget, async () => {
+    const evidence = await request("/api/workflow/evidence?" + new URLSearchParams({workflow, run}));
+    saveJSON("aidfw-evidence-" + workflow + "-" + run + ".json", evidence);
+    message("Downloaded signed workflow evidence.");
+  });
+});
+byId("watch-workflow").addEventListener("click", (event) => {
+  if (!workflowControl) return;
+  const {workflow, run, watched} = workflowControl;
+  if (selectedRun !== workflow + "/" + run) return;
+  void act(event.currentTarget, async () => {
+    const result = await request("/api/workflow/watch", {workflow, run, watched: !watched});
+    message(result.constraint || (result.watched ? "Workflow added to your watchlist." : "Workflow removed from your watchlist."));
+    await refresh();
+  });
+});
+byId("copy-workflow-link").addEventListener("click", async () => {
+  if (!workflowControl) return;
+  const {workflow, run} = workflowControl;
+  if (selectedRun !== workflow + "/" + run) return;
+  const url = new URL(workflowFragment(workflow, run), location.origin + "/").href;
+  try {
+    await navigator.clipboard.writeText(url);
+    message("Run link copied.");
+  } catch {
+    byId("workflow-link-fallback").hidden = false;
+    const field = byId("workflow-link-value");
+    field.value = url;
+    field.select();
+    message("Run link selected. Use your keyboard’s copy command.");
+  }
+});
 byId("approval-status").addEventListener("change", () => { void act(null, () => showApprovals()); });
+byId("telemetry-window").addEventListener("change", () => { void act(null, loadTelemetry); });
+byId("telemetry-compare").addEventListener("change", () => { void act(null, loadTelemetry); });
+byId("identity-state").addEventListener("change", showIdentityLifecycle);
+byId("identity-lifecycle").addEventListener("toggle", () => {
+  if (byId("identity-lifecycle").open) showIdentityLifecycle();
+});
+byId("preview-verb").addEventListener("change", updatePreviewFields);
+byId("preview-run").addEventListener("change", () => { void act(null, loadPreviewIdentities); });
+byId("preview-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const [workflow, run] = byId("preview-run").value.split("/");
+  const identity_id = byId("preview-identity").value;
+  if (!run || !identity_id) return;
+  const verb = byId("preview-verb").value;
+  const params = {};
+  if (verb === "read" && byId("preview-bytes").value) params.max_bytes = byId("preview-bytes").valueAsNumber;
+  if (["write", "execute"].includes(verb)) params.text = byId("preview-content").value;
+  void act(event.submitter, async () => {
+    const result = await request("/api/policy/preview", {workflow, run, identity_id, verb, params,
+      target: byId("preview-target").value.trim(), intent: byId("preview-intent").value.trim(),
+      untrusted: byId("preview-untrusted").checked});
+    showPreview(result);
+  });
+});
+byId("compare-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const [left_workflow, left_run] = byId("compare-baseline").value.split("/");
+  const [right_workflow, right_run] = byId("compare-candidate").value.split("/");
+  if (left_workflow === right_workflow && left_run === right_run) {
+    byId("compare-result").replaceChildren(empty("Select two different workflow runs."));
+    return;
+  }
+  void act(event.submitter, async () => {
+    const comparison = await request("/api/workflow/compare?" +
+      new URLSearchParams({left_workflow, left_run, right_workflow, right_run}));
+    showComparison(comparison);
+  });
+});
+byId("approval-filter").addEventListener("submit", (event) => {
+  event.preventDefault();
+  void act(event.submitter, () => showApprovals());
+});
 byId("older-approvals").addEventListener("click", (event) => { void act(event.currentTarget, () => showApprovals(nextApproval)); });
 byId("audit-filter").addEventListener("submit", (event) => {
   event.preventDefault();
@@ -597,6 +999,38 @@ byId("save-checkpoint").addEventListener("click", (event) => {
     message("Downloaded checkpoint for " + report.entries + " audit events.");
   });
 });
+byId("export-policy").addEventListener("click", (event) => {
+  void act(event.currentTarget, async () => {
+    const report = await request("/api/policy/export");
+    saveJSON("aidfw-policy.json", report);
+    message("Downloaded the active policy.");
+  });
+});
+byId("evidence-file").addEventListener("change", () => { byId("evidence-result").hidden = true; });
+byId("evidence-verify").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const file = byId("evidence-file").files[0];
+  if (!file) return;
+  void act(event.submitter, async () => {
+    const result = byId("evidence-result");
+    result.hidden = false;
+    result.textContent = "Verifying evidence…";
+    try {
+      if (file.size > 16 * 1024 * 1024) throw new Error("Choose a JSON file smaller than 16 MB.");
+      const evidence = await file.text();
+      if (file !== byId("evidence-file").files[0]) return;
+      const report = await request("/api/workflow/evidence/verify", evidence, {encoded: true});
+      if (file !== byId("evidence-file").files[0]) return;
+      result.textContent = report.valid
+        ? "Verified " + report.workflow + " · " + report.run + " · " + count.format(report.entries) + " audit entries"
+        : "Verification failed · " + readable(report.code);
+    } catch (error) {
+      if (file !== byId("evidence-file").files[0]) return;
+      result.textContent = error.message;
+      if (error.status === 401) throw error;
+    }
+  });
+});
 byId("model-probe").addEventListener("click", (event) => {
   void act(event.currentTarget, async () => {
     const previous = byId("model-diagnostic").textContent;
@@ -608,6 +1042,17 @@ byId("model-probe").addEventListener("click", (event) => {
     } catch (error) {
       byId("model-diagnostic").textContent = previous;
       throw error;
+    }
+  });
+});
+byId("rescan-model").addEventListener("click", (event) => {
+  void act(event.currentTarget, async () => {
+    byId("setup-summary").textContent = "Checking local setup…";
+    try {
+      const result = await request("/api/runtime/discover", {});
+      message(result.status === "detected" ? "Local model found." : "Setup still needs attention.");
+    } finally {
+      await showRuntime();
     }
   });
 });
@@ -646,5 +1091,5 @@ byId("resume").addEventListener("click", (event) => {
   });
 });
 
-showView(Object.hasOwn(names, fragment) ? fragment : "overview");
+showView(route(fragment) || "overview");
 void act(null, refresh);

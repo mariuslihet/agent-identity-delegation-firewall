@@ -5,9 +5,9 @@ import sqlite3
 import sys
 from pathlib import Path
 
+from .discovery import detect_model
 from .firewall import DEFAULT_POLICY, Firewall
-from .inspection import workflow_report
-from .model import LocalModel
+from .inspection import verify_workflow_evidence, workflow_evidence, workflow_report
 from .policy import LOCAL_ENDPOINT, Refusal
 from .scenario import CASES, resume_scenario, run_scenario
 from .state import private_file
@@ -28,10 +28,16 @@ def configuration(directory):
     return config
 
 
-def app(directory):
+def app(directory, *, discover=False, disabled=False):
     config = configuration(directory)
-    model = LocalModel(runtime_store=directory / "runtime", **config["model"]) if "model" in config else None
-    return Firewall(directory, config["policy"], model)
+    if not discover and "model" not in config:
+        return Firewall(directory, config["policy"])
+
+    def load():
+        return detect_model(directory, configuration(directory).get("model"), disabled=disabled)
+
+    model, report = load()
+    return Firewall(directory, config["policy"], model, model_setup=report, model_loader=load if discover and not disabled else None)
 
 
 def build_parser():
@@ -40,11 +46,12 @@ def build_parser():
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("init")
     configure = sub.add_parser("model-configure")
-    configure.add_argument("--ollama", type=Path, required=True)
-    configure.add_argument("--store", type=Path, required=True)
+    configure.add_argument("--ollama", type=Path)
+    configure.add_argument("--store", type=Path)
     configure.add_argument("--timeout-ms", type=int, default=60000)
     configure.add_argument("--memory-mib", type=int, default=8192)
     sub.add_parser("model-check")
+    sub.add_parser("doctor", help="Check Ollama and local weights without starting inference")
     for command in ("mint", "delegate", "execute", "scenario-resume"):
         call = sub.add_parser(command)
         call.add_argument("request", help="Path to JSON request, or - for stdin")
@@ -57,11 +64,19 @@ def build_parser():
     decide.add_argument("decision", choices=("approved", "denied"))
     decide.add_argument("--operator", help="Override the local operator ID")
     sub.add_parser("operator-id", help="Show the automatically assigned local operator ID")
+    access = sub.add_parser("access-link", help="Print the persistent operator dashboard link")
+    access.add_argument("--port", type=int, help="Override the last dashboard port")
+    access.add_argument("--rotate", action="store_true", help="Replace the saved key and revoke its previous link")
     audit = sub.add_parser("audit-verify")
     audit.add_argument("--checkpoint", type=Path, help="Compare against a previously saved verification report")
     inspect = sub.add_parser("inspect")
     inspect.add_argument("workflow")
     inspect.add_argument("run")
+    evidence = sub.add_parser("workflow-evidence", help="Export the signed report for a workflow")
+    evidence.add_argument("workflow")
+    evidence.add_argument("run")
+    verify_evidence = sub.add_parser("evidence-verify", help="Verify an exported report against this workspace")
+    verify_evidence.add_argument("file", type=Path)
     control = sub.add_parser("workflow-state")
     control.add_argument("workflow")
     control.add_argument("run")
@@ -72,7 +87,9 @@ def build_parser():
     scene.add_argument("case", choices=CASES)
     scene.add_argument("--note")
     serve = sub.add_parser("serve")
-    serve.add_argument("--port", type=int, default=8765)
+    serve.add_argument("--port", type=int, help="Dashboard port; use 0 for an available port")
+    serve.add_argument("--open", action="store_true", help="Open the dashboard in the default browser")
+    serve.add_argument("--no-model", action="store_true", help="Start with conservative approval rules and skip discovery")
     return parser
 
 
@@ -81,13 +98,32 @@ def main(argv=None):
     command, directory = args.command, args.state.resolve()
     firewall = None
     try:
-        if command == "model-configure":
+        if command == "access-link":
+            from .state import State
+            from .web import operator_url
+
+            state = State(directory)
+            port = args.port if args.port is not None else state.dashboard_port()
+            if not 1 <= port <= 65535:
+                raise ValueError("Choose a dashboard port between 1 and 65535.")
+            print(operator_url(port, state.operator_access(rotate=args.rotate)))
+            return 0
+        elif command == "doctor":
+            _, result = detect_model(directory, configuration(directory).get("model"))
+        elif command == "model-configure":
             directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-            settings = {"executable": str(args.ollama.resolve(strict=True)), "source_store": str(args.store.resolve(strict=True)),
-                        "timeout_ms": args.timeout_ms, "memory_mib": args.memory_mib}
-            model = LocalModel(runtime_store=directory / "runtime", **settings)
-            config = {**configuration(directory), "model": settings}
+            config = configuration(directory)
+            settings = {**config.get("model", {}), "timeout_ms": args.timeout_ms, "memory_mib": args.memory_mib}
+            if args.ollama is not None:
+                settings["executable"] = str(args.ollama)
+            if args.store is not None:
+                settings["source_store"] = str(args.store)
+            model, report = detect_model(directory, settings)
+            if model is None:
+                print(json.dumps(report, indent=2))
+                return 2
             result = {"status": "configured", "model": model.verify_weights()}
+            config["model"] = {**settings, "executable": str(model.exe), "source_store": str(model.source)}
             path = directory / "config.json"
             from .state import new_id
 
@@ -110,15 +146,24 @@ def main(argv=None):
                 raise ValueError("Provide a successful audit verification report as the checkpoint.")
             with state.transaction(check_audit=False) as db:
                 result = state.inspect_audit(db, anchor=anchor)
+        elif command == "evidence-verify":
+            from .state import State
+
+            state = State(directory, initialize=False)
+            evidence = json.loads(args.file.read_text(encoding="utf-8-sig"))
+            with state.transaction(check_audit=False) as db:
+                result = verify_workflow_evidence(state, db, evidence)
         else:
-            firewall = app(directory)
+            discover = command in {"serve", "model-check", "delegate", "execute", "scenario", "scenario-resume"}
+            firewall = app(directory, discover=discover, disabled=getattr(args, "no_model", False))
             if command == "init":
                 result = {"status": "initialized", "state": str(directory), "policy": firewall.policy_id}
             elif command == "model-check":
                 if firewall.model is None:
-                    raise ValueError("Configure the local model first.")
-                result = firewall.model.evaluate({"action": "read", "resource": "record:workspace/sundial",
-                                                  "intent": "Read the engraving catalogue", "role": "worker"})
+                    result = firewall.model_setup
+                else:
+                    result = firewall.model.evaluate({"action": "read", "resource": "record:workspace/sundial",
+                                                      "intent": "Read the engraving catalogue", "role": "worker"})
             elif command in {"mint", "delegate", "execute", "scenario-resume"}:
                 payload = json.load(sys.stdin) if args.request == "-" else json.loads(Path(args.request).read_text(encoding="utf-8-sig"))
                 if not isinstance(payload, dict):
@@ -138,13 +183,16 @@ def main(argv=None):
             elif command == "inspect":
                 with firewall.state.transaction() as db:
                     result = workflow_report(db, args.workflow, args.run)
+            elif command == "workflow-evidence":
+                with firewall.state.transaction() as db:
+                    result = workflow_evidence(firewall.state, db, args.workflow, args.run)
             elif command == "workflow-state":
                 operator = args.operator if args.operator is not None else firewall.state.local_operator()
                 result = firewall.set_workflow_state(args.workflow, args.run, args.desired_state, operator, args.reason)
             else:
                 from .web import serve
 
-                serve(firewall, args.port)
+                serve(firewall, args.port, open_browser=args.open)
                 return 0
     except (OSError, ValueError, TypeError, KeyError, RuntimeError, sqlite3.Error) as error:
         result = error.payload if isinstance(error, Refusal) else {"status": "error", "message": str(error)}
@@ -156,4 +204,4 @@ def main(argv=None):
     print(json.dumps(result, indent=2))
     if result.get("status") == "approval_required":
         return 3
-    return 2 if result.get("valid") is False or result.get("status") in {"error", "denied", "fallback"} else 0
+    return 2 if result.get("valid") is False or result.get("status") in {"error", "denied", "fallback", "needs_setup"} else 0

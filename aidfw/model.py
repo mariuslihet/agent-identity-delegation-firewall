@@ -20,7 +20,22 @@ MODEL_TAG = "qwen2.5-3b-instruct:latest"
 ENGINE_VERSION = "0.40.19"
 MANIFEST = Path("manifests-v2/ollama.com/library/qwen2.5-3b-instruct/latest")
 MODEL_SHA = "626b4a6678b86442240e33df819e00132d3ba7dddfe1cdc4fbb18e0a9615c62d"
+MODEL_SIZE = 2104932768
+GGUF_NAME = "qwen2.5-3b-instruct-q4_k_m.gguf"
 MANIFEST_SHA = "dba0215730c559513625db496737be299c54f045c6d24878cda41cf556f08de1"
+MODEL_CONFIG = b'{"model_format":"gguf","model_family":"qwen2","model_families":["qwen2"],"model_type":"3.4B","file_type":"Q4_K_M"}\n'
+MODEL_PARAMS = b'{"num_ctx":8192}\n'
+PINNED_MANIFEST = {
+    "schemaVersion": 2, "mediaType": "application/vnd.docker.distribution.manifest.v2+json",
+    "config": {"mediaType": "application/vnd.docker.container.image.v1+json",
+               "digest": "sha256:" + hashlib.sha256(MODEL_CONFIG).hexdigest(), "size": len(MODEL_CONFIG)},
+    "layers": [
+        {"mediaType": "application/vnd.ollama.image.model", "digest": "sha256:" + MODEL_SHA, "size": MODEL_SIZE, "from": GGUF_NAME},
+        {"mediaType": "application/vnd.ollama.image.params", "digest": "sha256:" + hashlib.sha256(MODEL_PARAMS).hexdigest(),
+         "size": len(MODEL_PARAMS)},
+    ],
+    "runner": "llamacpp", "format": "gguf",
+}
 MAX_RESPONSE = 65536
 MODEL_BUILD = "qwen2.5-3b-instruct/Q4_K_M"
 SCHEMA = {
@@ -180,9 +195,16 @@ class LocalModel:
             if self.source == self.store:
                 raise ModelError("MODEL_STORE_MUST_BE_PRIVATE")
             source_manifest = self.source / MANIFEST
-            if not verified_file(source_manifest, MANIFEST_SHA, 638, deadline):
+            cached_manifest = source_manifest.exists()
+            if cached_manifest:
+                if not verified_file(source_manifest, MANIFEST_SHA, 638, deadline):
+                    raise ModelError("MODEL_MANIFEST_MISMATCH")
+                manifest_bytes = source_manifest.read_bytes()
+            else:
+                manifest_bytes = (json.dumps(PINNED_MANIFEST, separators=(",", ":")) + "\n").encode("ascii")
+            if hashlib.sha256(manifest_bytes).hexdigest() != MANIFEST_SHA:
                 raise ModelError("MODEL_MANIFEST_MISMATCH")
-            manifest = json.loads(source_manifest.read_bytes())
+            manifest = json.loads(manifest_bytes)
             installed_manifest = self.store / MANIFEST
             installed_manifest.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
             (self.store / "blobs").mkdir(parents=True, mode=0o700, exist_ok=True)
@@ -190,6 +212,17 @@ class LocalModel:
                 sha = layer["digest"].removeprefix("sha256:")
                 name = "sha256-" + sha
                 source, local = self.source / "blobs" / name, self.store / "blobs" / name
+                if not cached_manifest and sha != MODEL_SHA:
+                    payload = MODEL_CONFIG if layer is manifest["config"] else MODEL_PARAMS
+                    try:
+                        private_file(local, payload)
+                    except FileExistsError:
+                        pass
+                    if not verified_file(local, sha, layer["size"], deadline):
+                        raise ModelError("MODEL_WEIGHT_MISMATCH")
+                    continue
+                if sha == MODEL_SHA and not source.is_file() and not cached_manifest:
+                    source = self.source / GGUF_NAME
                 if not local.exists():
                     snapshot_layer(source, local, sha, layer["size"], deadline)
                 elif not verified_file(local, sha, layer["size"], deadline):
@@ -199,7 +232,7 @@ class LocalModel:
                     snapshot_layer(source, local, sha, layer["size"], deadline)
             if not installed_manifest.exists():
                 try:
-                    private_file(installed_manifest, source_manifest.read_bytes())
+                    private_file(installed_manifest, manifest_bytes)
                 except FileExistsError:
                     pass
             if not verified_file(installed_manifest, MANIFEST_SHA, 638, deadline):
@@ -207,7 +240,7 @@ class LocalModel:
             manifest_blob = self.store / "blobs" / ("sha256-" + MANIFEST_SHA)
             if not manifest_blob.exists():
                 try:
-                    private_file(manifest_blob, installed_manifest.read_bytes())
+                    private_file(manifest_blob, manifest_bytes)
                 except FileExistsError:
                     pass
             if not verified_file(manifest_blob, MANIFEST_SHA, 638, deadline):

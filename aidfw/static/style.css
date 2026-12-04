@@ -25,7 +25,6 @@ button, a, input, select, textarea, summary { -webkit-tap-highlight-color: trans
 .skip:focus { position: fixed; top: .7rem; left: .7rem; z-index: 20; padding: .6rem 1rem; background: #fff; border-radius: 6px }
 .sidebar { background: var(--nav); color: #e7eefb; position: sticky; top: 0; height: 100vh; display: flex; flex-direction: column; padding: 22px 14px 15px }
 .brand { display: flex; gap: .7rem; align-items: center; padding: 0 6px; color: #f4f7ff; text-decoration: none }
-.brand-mark { width: 38px; height: 38px; flex: 0 0 38px; display: grid; place-items: center; border-radius: 9px; color: #fcfdff; background: #3264c4; font-weight: 850; font-size: 30px; line-height: 1 }
 .brand strong, .sidebar-foot strong { display: block; font-size: .99rem }
 .brand small, .sidebar-foot small { display: block; color: #acbbd1; font-size: .77rem }
 .sidebar nav { display: grid; gap: 5px; margin-top: 21px }
@@ -33,11 +32,7 @@ button, a, input, select, textarea, summary { -webkit-tap-highlight-color: trans
 .sidebar nav a { min-height: 41px; display: flex; align-items: center; gap: .65rem; padding: .45rem .63rem; border-radius: 7px; color: #d7e3f5; text-decoration: none; font-weight: 600 }
 .sidebar nav a:hover, .sidebar nav a[aria-current="page"] { color: #fff; background: var(--nav-active) }
 .sidebar nav a[aria-current="page"] { box-shadow: inset 3px 0 #80a8ff }
-.sidebar nav a > span { width: 1.25rem; flex: 0 0 1.25rem; text-align: center; color: #a7c7ff }
-.sidebar nav b { margin-left: auto; font-size: .74rem; background: #4467a7; color: #fff; padding: 0 .4rem; border-radius: 5px }
 .sidebar-foot { margin-top: auto; border-top: 1px solid #384960; display: flex; align-items: center; gap: .65rem; padding: .85rem .55rem .2rem }
-.live-dot, .tag i { width: .56rem; height: .56rem; border-radius: 50%; display: inline-block; flex: 0 0 .56rem; background: currentColor }
-.live-dot { color: #5ae0a6 }
 .shell { min-width: 0 }
 .topbar { background: #fff; display: flex; justify-content: space-between; align-items: center; gap: 1rem; padding: 12px clamp(16px, 3vw, 42px); min-height: 63px; border-bottom: 1px solid var(--line) }
 .breadcrumbs, .toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: .65rem }
@@ -48,18 +43,12 @@ main:focus { outline: none }
 .page-heading { display: flex; align-items: end; justify-content: space-between; gap: 1rem; margin-bottom: 22px }
 .page-heading h1 { font-size: clamp(1.7rem, 3.2vw, 2.45rem); line-height: 1.13; letter-spacing: -.042em; margin: .23rem 0 .35rem }
 .page-heading p, .card-heading p { color: var(--muted); margin: 0 }
-.page-heading .eyebrow { font-size: .71rem; font-weight: 800; letter-spacing: .13em; text-transform: uppercase; color: var(--blue) }
 .button { display: inline-flex; gap: .4rem; align-items: center; justify-content: center; min-height: 38px; padding: .44rem .77rem; border: 1px solid transparent; border-radius: 7px; font-weight: 700; cursor: pointer; text-decoration: none; line-height: 1.25 }
 .button:hover { filter: brightness(.96) }
 .button:disabled { opacity: .63; cursor: progress }
 .primary { color: #fff; background: #2659bd }
 .secondary { color: #233750; background: #fff; border-color: #cbd6e5 }
 .danger { color: #8d2932; background: #fff6f6; border-color: #e7abb1 }
-.tag { display: inline-flex; align-items: center; width: fit-content; gap: .38rem; padding: .15rem .54rem; min-height: 25px; border-radius: 6px; font-size: .76rem; font-weight: 750; white-space: nowrap }
-.tag.neutral { background: #eef2f8; color: #435570 }
-.tag.good { background: #e5f5ee; color: #146248 }
-.tag.warn { background: #fff1d9; color: #824d07 }
-.tag.bad { background: #fdecef; color: #992b3d }
 #status:empty { display: none }
 #status { background: #e9f1fc; color: #173c7a; border: 1px solid #c9dbf6; border-radius: 8px; padding: .6rem .85rem; margin-bottom: 1rem; overflow-wrap: anywhere }
 .notice { padding: 1.3rem; max-width: 640px }
@@ -72,16 +61,12 @@ main:focus { outline: none }
 .card-heading a:hover { text-decoration: underline }
 .card-body { padding: 0 17px 16px }
 .card-body h3 { font-size: .95rem; margin: 0 0 .55rem }
+.state-text { color: var(--muted); font-size: .82rem; font-weight: 650 }
 .kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 13px; margin-bottom: 16px }
 .kpi { padding: 13px 15px; display: grid; justify-items: start; gap: .18rem }
-.kpi > span:not(.kpi-icon) { color: var(--muted); font-weight: 650; font-size: .84rem; margin-top: .15rem }
+.kpi > span { color: var(--muted); font-weight: 650; font-size: .84rem; margin-top: .15rem }
 .kpi strong { font-size: clamp(1.24rem, 2.2vw, 1.88rem); line-height: 1.08; letter-spacing: -.035em }
 .kpi small, .empty { color: var(--muted) }
-.kpi-icon { display: grid; place-items: center; width: 31px; height: 31px; border-radius: 7px; font-size: 17px; font-weight: 750 }
-.blue { color: #2555ac; background: #eaf1ff }
-.green { color: #146b55; background: #e6f5ee }
-.violet { color: #5f519f; background: #eeeafa }
-.amber { color: #87530c; background: #fff0d6 }
 .overview-grid, .detail-grid { display: grid; grid-template-columns: minmax(0, 1.62fr) minmax(0, 1fr); gap: 16px; align-items: start }
 .overview-grid { align-items: stretch }
 .detail-grid { margin: 16px 0 }
@@ -116,6 +101,7 @@ label > input, label > select { margin-top: .25rem }
 textarea { resize: vertical }
 form > .button { margin-top: .8rem }
 .filters > .button { margin-top: 0 }
+.filters > .checkbox { flex: 0 0 auto; align-self: end; min-height: 38px; white-space: nowrap }
 .operator-help { margin: 0; padding: 0 17px 12px; font-size: .82rem }
 #operator { color: #435773; background: #f6f8fc; font-family: "Cascadia Mono", Consolas, monospace }
 .checkbox { display: flex; align-items: center; gap: .55rem }
@@ -143,6 +129,8 @@ td pre { max-width: 52vw }
 .metric { padding: 14px 15px }
 .metric h2 { font-size: 1rem; margin: 0 0 .65rem }
 .bar { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .2rem .5rem; border-top: 1px solid #e7edf5; padding: .55rem 0; color: var(--muted); font-size: .85rem }
+.metric-comparison { grid-column: 1 / -1 }
+#identity-table small { display: block; overflow-wrap: anywhere }
 meter { grid-column: 1 / -1; width: 100%; height: .66rem; accent-color: #4e78cc }
 meter::-webkit-meter-bar { background: #e9eef8; border: 0; border-radius: 3px }
 meter::-webkit-meter-optimum-value { background: #4e78cc; border-radius: 3px }
