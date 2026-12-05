@@ -18,6 +18,7 @@
       <span class="nav-group">Workspace</span>
       <a href="#overview" data-view="overview">Overview</a>
       <a href="#workflows" data-view="workflows">Workflows</a>
+      <a href="#records" data-view="records">Records</a>
       <a href="#approvals" data-view="approvals">Approvals</a>
       <a href="#scenarios" data-view="scenarios">Scenario lab</a>
       <a href="#policy-lab" data-view="policy-lab">Policy lab</a>
@@ -98,7 +99,7 @@
               <details id="identity-lifecycle" hidden>
                 <summary>Identity lifecycle</summary>
                 <label for="identity-state">Identity state</label>
-                <select id="identity-state"><option value="">All identities</option><option value="soon">Expires within 5 minutes</option><option value="expired">Expired</option><option value="revoked">Revoked, including descendants</option><option value="active">Active for more than 5 minutes</option></select>
+                <select id="identity-state"><option value="">All identities</option><option value="soon">Expires within 5 minutes</option><option value="suspended">Suspended, including descendants</option><option value="expired">Expired</option><option value="revoked">Revoked, including descendants</option><option value="active">Active for more than 5 minutes</option></select>
                 <p id="identity-empty" class="empty" hidden>No identities match this state.</p>
                 <div class="table-wrap"><table id="identity-table"><thead><tr><th>Agent and identity</th><th>State</th><th>Expiry</th></tr></thead><tbody id="identity-rows"></tbody></table></div>
               </details>
@@ -113,6 +114,17 @@
                 <label for="control-reason">Reason for changing workflow state</label><input id="control-reason" maxlength="500" required>
                 <button type="submit" class="button secondary" id="change-workflow-state">Pause workflow</button>
               </form>
+              <details id="workflow-budget" hidden>
+                <summary>Tool call budget</summary>
+                <p id="workflow-budget-status" class="empty"></p>
+                <form id="workflow-budget-form">
+                  <label for="workflow-budget-limit">Total successful calls (leave blank for unlimited)</label>
+                  <input id="workflow-budget-limit" type="number" min="0" max="100000" step="1">
+                  <label for="workflow-budget-reason">Reason for changing the budget</label>
+                  <input id="workflow-budget-reason" maxlength="500" required>
+                  <button type="submit" class="button secondary">Save budget</button>
+                </form>
+              </details>
               <form id="revoke-identity" class="separated" hidden>
                 <h3>Revoke identity</h3>
                 <label for="revoke-target">Identity</label><select id="revoke-target" required></select>
@@ -142,16 +154,107 @@
         </article>
       </section>
 
+      <section id="records" data-screen="records" hidden>
+        <div class="page-heading"><div><h1>Records</h1><p>Inspect saved versions, compare changes, and recover local record content.</p></div></div>
+        <article class="card">
+          <div class="card-heading"><h2>Record directory</h2></div>
+          <form id="record-search-form" class="filters">
+            <label>Resource path<input id="record-search" type="search" maxlength="400"></label>
+            <button type="submit" class="button secondary">Search records</button>
+          </form>
+          <div class="table-wrap"><table><thead><tr><th>Resource</th><th>Current state</th></tr></thead><tbody id="record-list"></tbody></table></div>
+          <p id="records-empty" class="panel-empty empty" hidden>No records match this search.</p>
+          <button type="button" class="button secondary load-more" id="more-records" hidden>Load more records</button>
+        </article>
+        <article class="card separated" id="record-history" hidden>
+          <div class="card-heading"><div><h2 id="record-history-title">Version history</h2><p id="record-history-summary"></p></div></div>
+          <div class="table-wrap"><table><thead><tr><th>Revision</th><th>Change</th><th>Recorded at</th><th>Signed event</th></tr></thead><tbody id="record-versions"></tbody></table></div>
+          <button type="button" class="button secondary load-more" id="more-record-versions" hidden>Load earlier versions</button>
+          <div class="card-body">
+            <form id="record-compare-form" hidden>
+              <h3>Compare versions</h3>
+              <div>
+                <label>Earlier version<select id="record-compare-left" required></select></label>
+                <label>Later version<select id="record-compare-right" required></select></label>
+              </div>
+              <button type="submit" class="button secondary">Compare</button>
+              <div id="record-diff" aria-live="polite"></div>
+            </form>
+            <div id="record-content" class="separated" aria-live="polite" hidden>
+              <h3 id="record-content-title">Version content</h3>
+              <p id="record-content-digest" class="empty"></p>
+              <pre id="record-content-text"></pre>
+              <p id="record-content-deleted" class="empty" hidden>This version records a deletion.</p>
+              <form id="record-restore-form" hidden>
+                <label for="record-restore-confirm">Type the full record resource to confirm</label>
+                <input id="record-restore-confirm" maxlength="400" required>
+                <label for="record-restore-reason">Reason for restoring this version</label>
+                <input id="record-restore-reason" maxlength="500" required>
+                <button type="submit" class="button secondary">Restore as a new version</button>
+              </form>
+            </div>
+          </div>
+        </article>
+        <details class="card card-body separated" id="recovery-plans">
+          <summary>Recovery plans</summary>
+          <p>Prepare up to 20 record restorations, review the plan, and apply them as one transaction.</p>
+          <form id="recovery-prepare-form">
+            <label for="recovery-mode">Source</label>
+            <select id="recovery-mode"><option value="versions">Selected revisions</option><option value="checkpoint">Audit checkpoint</option></select>
+            <label for="recovery-checkpoint" id="recovery-checkpoint-label" hidden>Signed audit event sequence</label>
+            <input id="recovery-checkpoint" type="number" step="1" min="1" hidden disabled>
+            <label for="recovery-selection" id="recovery-selection-label">One record and revision per line, separated by a vertical bar</label>
+            <textarea id="recovery-selection" rows="4" maxlength="8500" required placeholder="record:workspace/catalogue/item | 42"></textarea>
+            <label for="recovery-minutes">Expires after (minutes)</label>
+            <input id="recovery-minutes" type="number" step="1" min="1" max="120" value="30" required>
+            <label for="recovery-reason">Reason for preparing the plan</label>
+            <input id="recovery-reason" maxlength="500" required>
+            <button type="submit" class="button secondary">Prepare recovery plan</button>
+          </form>
+          <div class="separated">
+            <label for="recent-recovery-plans">Recent plans</label>
+            <select id="recent-recovery-plans"><option value="">Select a plan</option></select>
+            <form id="recovery-inspect-form">
+              <label for="recovery-plan-id">Plan ID</label>
+              <input id="recovery-plan-id" maxlength="64" required>
+              <button type="submit" class="button secondary">Validate plan</button>
+            </form>
+          </div>
+          <div id="recovery-review" class="separated" hidden>
+            <h3 id="recovery-review-title">Plan review</h3>
+            <p id="recovery-review-status" role="status"></p>
+            <p id="recovery-review-links" class="toolbar"></p>
+            <div class="table-wrap">
+              <table><thead><tr><th>Record</th><th>Source revision</th><th>Expected revision</th><th>Result</th></tr></thead><tbody id="recovery-review-items"></tbody></table>
+            </div>
+            <form id="recovery-apply-form" hidden>
+              <label for="recovery-confirm">Type the plan ID to confirm</label>
+              <input id="recovery-confirm" maxlength="64" required>
+              <button type="submit" class="button secondary">Apply plan</button>
+            </form>
+            <details id="recovery-cancel" hidden>
+              <summary>Cancel plan</summary>
+              <form id="recovery-cancel-form">
+                <label for="recovery-cancel-reason">Reason for cancellation</label>
+                <input id="recovery-cancel-reason" maxlength="500" required>
+                <button type="submit" class="button secondary">Cancel plan</button>
+              </form>
+            </details>
+          </div>
+        </details>
+      </section>
+
       <section id="approvals" data-screen="approvals" hidden>
         <div class="page-heading"><div><h1>Approvals</h1><p>Review the exact authority, parameters, and risk behind a blocked operation.</p></div></div>
         <article class="card">
           <div class="card-heading"><div><h2>Approval queue</h2><p>Read the signed context before recording a decision.</p></div></div>
-          <div class="filters"><label>Approval status<select id="approval-status"><option value="">All statuses</option><option value="pending">Pending</option><option value="approved">Approved</option><option value="denied">Denied</option><option value="expired">Expired</option><option value="consumed">Consumed</option></select></label><label>Operator ID <input id="operator" readonly aria-describedby="operator-help"></label><button type="button" class="button secondary" id="copy-operator" disabled>Copy ID</button></div>
+          <div class="filters"><label>Approval status<select id="approval-status"><option value="">All statuses</option><option value="pending">Pending</option><option value="approved">Approved</option><option value="denied">Denied</option><option value="expired">Expired</option><option value="consumed">Consumed</option><option value="withdrawn">Withdrawn</option><option value="dismissed">Dismissed</option><option value="cancelled">Cancelled</option></select></label><label>Operator ID <input id="operator" readonly aria-describedby="operator-help"></label><button type="button" class="button secondary" id="copy-operator" disabled>Copy ID</button></div>
           <div class="filters"><p id="operator-help" class="empty">Your local operator ID is assigned and used automatically.</p><button id="forget-access" type="button" class="button secondary">Sign out of this browser</button></div>
           <form id="approval-filter" class="filters">
+            <label>Request type<select id="approval-kind"><option value="">All requests</option><option value="execute">Tool calls</option><option value="delegate">Delegations</option></select></label>
             <label>Workflow<input id="approval-workflow" type="search" maxlength="64" placeholder="Exact workflow name"></label>
             <label>Risk tier<select id="approval-tier"><option value="">All tiers</option><option value="critical">Critical</option><option value="high">High</option><option value="medium">Medium</option><option value="low">Low</option></select></label>
-            <label>Approval readiness<select id="approval-readiness"><option value="">All conditions</option><option value="ready">Ready</option><option value="paused">Workflow paused</option><option value="stale">Fresh approval needed</option><option value="unverified">Integrity review</option></select></label>
+            <label>Approval readiness<select id="approval-readiness"><option value="">All conditions</option><option value="ready">Ready</option><option value="paused">Workflow paused</option><option value="locked">Workspace locked</option><option value="held">Resource on hold</option><option value="suspended">Identity branch suspended</option><option value="stale">Fresh approval needed</option><option value="unverified">Integrity review</option></select></label>
             <label>Pending approval expires within<select id="approval-due"><option value="">Any time</option><option value="1">1 minute</option><option value="5">5 minutes</option><option value="15">15 minutes</option><option value="30">30 minutes</option></select></label>
             <button type="submit" class="button secondary">Apply filters</button>
           </form>
@@ -227,7 +330,7 @@
           <form id="audit-filter" class="filters">
             <label>Search<input id="audit-search" type="search" maxlength="160" placeholder="Workflow, target, attempt, or code"></label>
             <label>Operator ID<input id="audit-operator" type="search" maxlength="64" placeholder="Exact operator ID"></label>
-            <label>Event<select id="audit-event"><option value="">All events</option><option value="execute">Tool execution</option><option value="delegate">Delegation</option><option value="workflow_control">Workflow control</option><option value="workflow_note">Workflow note</option><option value="approval_decision">Approval decision</option><option value="revoke">Identity revocation</option><option value="model_probe">Model diagnostic</option></select></label>
+            <label>Event<select id="audit-event"><option value="">All events</option><option value="execute">Tool execution</option><option value="delegate">Delegation</option><option value="workflow_control">Workflow control</option><option value="workflow_budget">Tool call budget</option><option value="workspace_lockdown">Workspace lockdown</option><option value="resource_hold">Resource hold</option><option value="identity_suspension">Identity suspension</option><option value="step_up_rule">Step-up rule</option><option value="record_version">Record version</option><option value="record_restore">Record restoration</option><option value="recovery_plan">Recovery plan</option><option value="recovery_apply">Recovery application</option><option value="recovery_cancel">Recovery cancellation</option><option value="workflow_note">Workflow note</option><option value="approval_decision">Approval decision</option><option value="approval_withdrawn">Approval withdrawal</option><option value="approval_dismissed">Approval dismissal</option><option value="approval_cancelled">Agent cancellation</option><option value="revoke">Identity revocation</option><option value="model_probe">Model diagnostic</option></select></label>
             <label>Outcome<select id="audit-status"><option value="">All outcomes</option><option value="allowed">Allowed</option><option value="issued">Issued</option><option value="denied">Denied</option><option value="approval_required">Approval required</option><option value="revoked">Revoked</option></select></label>
             <label>From date<input id="audit-since" type="date" min="1970-01-02"></label>
             <label>Through date<input id="audit-until" type="date" min="1970-01-02"></label>
@@ -249,6 +352,30 @@
 
       <section id="runtime" data-screen="runtime" hidden>
         <div class="page-heading"><div><h1>Runtime &amp; policy</h1><p>Inspect model provenance, policy limits, and signing-key lifecycles.</p></div><button type="button" class="button primary" id="model-probe">Run model diagnostic</button></div>
+        <details class="card card-body" id="workspace-lockdown">
+          <summary>Workspace lockdown</summary>
+          <p id="lockdown-status" class="empty" role="status">Checking workspace state…</p>
+          <form id="lockdown-form">
+            <label for="lockdown-reason">Reason for changing workspace state</label><input id="lockdown-reason" maxlength="500" required>
+            <button type="submit" id="lockdown-submit" class="button danger" disabled>Lock workspace</button>
+          </form>
+        </details>
+        <details class="card card-body" id="resource-holds">
+          <summary>Resource holds</summary>
+          <form id="resource-hold-form">
+            <label for="hold-target">Resource</label>
+            <input id="hold-target" maxlength="400" placeholder="record:workspace/catalogue" required>
+            <label for="hold-action">Action</label>
+            <select id="hold-action"><option value="">All actions</option><option value="read">Read</option><option value="write">Write</option><option value="delete">Delete</option><option value="execute">Execute</option></select>
+            <label class="checkbox"><input id="hold-subtree" type="checkbox"> Include child paths</label>
+            <label for="hold-minutes">Duration in minutes (blank until released)</label>
+            <input id="hold-minutes" type="number" step="1" min="1" max="10080">
+            <label for="hold-reason">Reason for placing the hold</label>
+            <input id="hold-reason" maxlength="500" required>
+            <button type="submit" class="button secondary">Place resource hold</button>
+          </form>
+          <div id="active-holds" class="separated"></div>
+        </details>
         <article class="card">
           <div class="card-heading"><div><h2>Automatic setup</h2><p id="setup-summary">Checking local setup…</p></div><button type="button" class="button secondary" id="rescan-model" hidden>Check setup again</button></div>
           <div class="card-body"><dl id="setup-checks"></dl></div>

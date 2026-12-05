@@ -77,6 +77,31 @@ async function capture(width, height, file) {
   await writeFile(join(evidencePath, file), Buffer.from(image.data, "base64"));
 }
 
+async function submit(path, body, credential = dashboard.split("#")[1]) {
+  const response = await fetch(new URL(path, dashboard), {
+    method: "POST",
+    headers: {Authorization: "Bearer " + credential, "Content-Type": "application/json"},
+    body: JSON.stringify(body),
+  });
+  const result = await response.json();
+  assert.ok(response.ok || response.status === 409, (result.code || "HTTP error") + " at " + path);
+  return result;
+}
+
+async function commitRecordDraft(draft, approvalId) {
+  const {token, ...action} = draft;
+  const pending = approvalId ? {approval_id: approvalId}
+    : await submit("/api/agent/execute", {...action, nonce: crypto.randomUUID()}, token);
+  assert.ok(pending.approval_id);
+  const decision = await submit("/api/approval", {id: pending.approval_id, decision: "approved"});
+  assert.equal(decision.status, "approved");
+  const result = await submit("/api/agent/execute", {
+    ...action, nonce: crypto.randomUUID(), approval_id: pending.approval_id,
+  }, token);
+  assert.equal(result.status, "allowed");
+  return result.created_record_revision;
+}
+
 try {
   await command("Browser.setDownloadBehavior", {behavior: "allow", downloadPath});
   await command("Page.navigate", {url: dashboard.split("#")[0]});
@@ -214,11 +239,35 @@ try {
   await command("DOM.setFileInputFiles", {nodeId, files: [evidenceFile]});
   await evaluate("document.getElementById('evidence-verify').requestSubmit()");
   await until("document.getElementById('evidence-result').textContent.startsWith('Verified shipping')");
+  await evaluate(`document.getElementById("workspace-lockdown").open = true;
+    document.getElementById("lockdown-reason").value = "Reconcile the shipping register";
+    document.getElementById("lockdown-submit").click()`);
+  await until("document.getElementById('lockdown-status').textContent.startsWith('Workspace locked') && !document.getElementById('lockdown-submit').disabled");
+  await evaluate(`document.getElementById("lockdown-reason").value = "Shipping register reconciled";
+    document.getElementById("lockdown-submit").click()`);
+  await until("document.getElementById('lockdown-status').textContent.startsWith('Agent activity enabled')");
+  await evaluate(`document.getElementById("resource-holds").open = true;
+    document.getElementById("hold-target").value = "record:workspace/catalogue";
+    document.getElementById("hold-action").value = "write";
+    document.getElementById("hold-subtree").checked = true;
+    document.getElementById("hold-minutes").value = "15";
+    document.getElementById("hold-reason").value = "Verify catalogue intake";
+    document.querySelector("#resource-hold-form button").click()`);
+  await until("document.querySelector('#active-holds article')?.textContent.includes('catalogue and child paths')");
+  await evaluate(`document.querySelector("#active-holds details").open = true;
+    document.querySelector("#active-holds input").value = "Intake review complete";
+    document.querySelector("#active-holds button").click()`);
+  await until("document.getElementById('active-holds').textContent.includes('No active resource holds')");
   await view("workflows");
   await evaluate("sessionStorage.removeItem('aidfw-workflow')");
   await command("Page.navigate", {url: dashboard.split("#")[0] + deepLink});
   await command("Page.reload");
   await until("document.getElementById('workflow-label').textContent.includes('shipping')");
+  await evaluate(`document.getElementById("workflow-budget").open = true;
+    document.getElementById("workflow-budget-limit").value = "1";
+    document.getElementById("workflow-budget-reason").value = "Limit each run to one checksum";
+    document.querySelector("#workflow-budget-form button").click()`);
+  await until("document.getElementById('workflow-budget-status').textContent === '1 of 1 successful calls used'");
   await until("!document.getElementById('revoke-identity').hidden");
   await evaluate(`document.getElementById("identity-lifecycle").open = true;
     document.getElementById("identity-state").value = "active";
@@ -278,6 +327,122 @@ try {
   await until("document.getElementById('compare-result').textContent.includes('Added capabilities')");
   assert.ok(await evaluate("document.querySelector('#compare-result table').textContent.includes('shipping')"));
   await view("approvals");
+  await evaluate(`document.getElementById("approval-workflow").value = "survey";
+    document.getElementById("approval-filter").requestSubmit()`);
+  await until("document.querySelector('.approval button')?.textContent === 'Approve'");
+  await evaluate("document.querySelector('.approval button').click()");
+  await until("document.querySelector('.approval .state-text')?.textContent === 'approved'");
+  await evaluate(`document.querySelector(".approval form").closest("details").open = true;
+    document.querySelector(".approval form input").value = "Review the survey before granting access";
+    document.querySelector(".approval form button").click()`);
+  await until("document.querySelector('.approval .state-text')?.textContent === 'withdrawn'");
+  await view("scenarios");
+  await evaluate(`document.getElementById("case").value = "workflow-status";
+    document.querySelector("#runner button[type=submit]").click()`);
+  await until("!document.getElementById('scenario-actions').hidden && !document.querySelector('#runner button[type=submit]').disabled");
+  await view("approvals");
+  await until("document.querySelector('.approval .state-text')?.textContent === 'pending'");
+  await evaluate(`document.querySelector(".approval form").closest("details").open = true;
+    document.querySelector(".approval form input").value = "The pending status request is no longer needed";
+    document.querySelector(".approval form button").click()`);
+  await until("document.querySelector('.approval .state-text')?.textContent === 'dismissed'");
+  const archived = await submit("/api/scenario", {case: "archive", note: "Original reviewed catalogue text"});
+  const draft = archived.continuation;
+  const olderRevision = await commitRecordDraft(draft, archived.write.approval_id);
+  const editedRevision = await commitRecordDraft({...draft, params: {text: "Second catalogue revision"}});
+  const secondArchive = await submit("/api/scenario", {case: "archive", note: "Original text of the second record"});
+  const secondDraft = secondArchive.continuation;
+  const recoveryCheckpoint = await commitRecordDraft(secondDraft, secondArchive.write.approval_id);
+  await view("records");
+  const recordLink = "Array.from(document.querySelectorAll('#record-list a')).find((link) => link.textContent === " +
+    JSON.stringify(draft.target) + ")";
+  await until(recordLink);
+  await evaluate(recordLink + ".click()");
+  await until("document.querySelectorAll('#record-versions tr').length === 2");
+  await evaluate("document.querySelector('#record-compare-form button').click()");
+  await until("document.getElementById('record-diff').textContent.includes('-Original reviewed catalogue text')");
+  assert.match(await evaluate("document.getElementById('record-diff').textContent"), /\+Second catalogue revision/);
+  const olderButton = "Array.from(document.querySelectorAll('#record-versions button')).find((button) => button.textContent === '#" +
+    olderRevision + "')";
+  await evaluate(olderButton + ".click()");
+  await until("!document.getElementById('record-restore-form').hidden");
+  assert.match(await evaluate("document.getElementById('record-history-summary').textContent"), new RegExp(String(editedRevision)));
+  const concurrentRevision = await commitRecordDraft({...draft, params: {text: "Change made after review"}});
+  const restore = `document.getElementById("record-restore-confirm").value = ${JSON.stringify(draft.target)};
+    document.getElementById("record-restore-reason").value = "Recover the reviewed catalogue text";
+    document.querySelector("#record-restore-form button").click()`;
+  await evaluate(restore);
+  await until("document.getElementById('status').textContent.includes('The record changed since')");
+  await evaluate("document.getElementById('refresh').click()");
+  await until(`document.getElementById('record-history-summary').textContent.endsWith('${concurrentRevision}')
+    && document.querySelectorAll('#record-versions tr').length === 3`);
+  await evaluate(olderButton + ".click()");
+  await until("!document.getElementById('record-restore-form').hidden");
+  await evaluate(restore);
+  await until("document.querySelector('#record-versions tr')?.textContent.includes('restore')");
+  await evaluate("document.querySelector('#record-versions button').click()");
+  await until("document.getElementById('record-content-text').textContent === 'Original reviewed catalogue text'");
+  assert.ok(await evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1"));
+  await commitRecordDraft({...secondDraft, params: {text: "The second record was edited after the checkpoint"}});
+  await evaluate(`document.getElementById("recovery-plans").open = true;
+    const mode = document.getElementById("recovery-mode");
+    mode.value = "checkpoint";
+    mode.dispatchEvent(new Event("change"));
+    document.getElementById("recovery-checkpoint").value = "${recoveryCheckpoint}";
+    document.getElementById("recovery-selection").value = ${JSON.stringify(draft.target + "\n" + secondDraft.target)};
+    document.getElementById("recovery-reason").value = "Restore both records to the catalogue checkpoint";
+    document.querySelector("#recovery-prepare-form button").click()`);
+  await until("document.getElementById('recovery-review-status').textContent.startsWith('Ready to apply')");
+  assert.equal(await evaluate("document.querySelectorAll('#recovery-review-items tr').length"), 2);
+  await evaluate(`document.getElementById("recovery-confirm").value = document.getElementById("recovery-plan-id").value;
+    document.querySelector("#recovery-apply-form button").click()`);
+  await until("document.querySelector('#recovery-review-links a:last-child')?.textContent === 'Signed receipt'");
+  assert.equal(await evaluate("Array.from(document.querySelectorAll('#recovery-review-items tr')).filter((row) => row.textContent.includes('Restored as #')).length"), 2);
+  await until("document.querySelectorAll('#record-versions tr').length === 5");
+  await evaluate("document.querySelector('#record-versions button').click()");
+  await until("document.getElementById('record-content-text').textContent === 'Second catalogue revision'");
+  const suspension = await submit("/api/permissions/suspend", {
+    identity_id: archived.write.identity_id,
+    reason: "Review the catalogue worker",
+  });
+  assert.equal(suspension.status, "enabled");
+  await view("workflows?" + new URLSearchParams({workflow: archived.workflow, run: archived.run}));
+  await until("document.getElementById('chain').textContent.includes('suspended')");
+  await evaluate(`document.getElementById("identity-lifecycle").open = true;
+    document.getElementById("identity-state").value = "suspended";
+    document.getElementById("identity-state").dispatchEvent(new Event("change"))`);
+  assert.match(await evaluate("document.getElementById('identity-rows').textContent"), /Suspended directly/);
+  const released = await submit("/api/permissions/release", {
+    control_type: "identity_suspension", control_id: suspension.control_id, reason: "Catalogue worker reviewed",
+  });
+  assert.equal(released.status, "released");
+  await evaluate("document.getElementById('refresh').click()");
+  await until("document.getElementById('chain').querySelectorAll('li').length === 3 && !document.getElementById('chain').textContent.includes('suspended')");
+  const delegationRule = await submit("/api/permissions/step-up", {
+    target: draft.target, verb: "read", operation: "delegate", role: "worker", reason: "Review catalogue delegation",
+  });
+  assert.equal(delegationRule.status, "enabled");
+  const childRequest = {
+    binding: draft.binding, child_agent: "assistant_cataloguer", child_instance: crypto.randomUUID(), role: "worker",
+    grant: [{resource: draft.target, action: "read"}], ttl_ms: 30000,
+  };
+  const delegationPending = await submit("/api/agent/delegate", {...childRequest, nonce: crypto.randomUUID()}, draft.token);
+  assert.equal(delegationPending.status, "approval_required");
+  assert.ok(!delegationPending.token);
+  await view("approvals");
+  await evaluate(`document.getElementById("approval-workflow").value = "archive";
+    document.getElementById("approval-kind").value = "delegate";
+    document.getElementById("approval-status").value = "";
+    document.getElementById("approval-filter").requestSubmit()`);
+  await until("document.querySelector('.approval strong')?.textContent.includes('Delegate to assistant_cataloguer')");
+  await evaluate("document.querySelector('.approval button').click()");
+  await until("document.querySelector('.approval .state-text')?.textContent === 'approved'");
+  const delegated = await submit("/api/agent/delegate", {
+    ...childRequest, nonce: crypto.randomUUID(), approval_id: delegationPending.approval_id,
+  }, draft.token);
+  assert.equal(delegated.status, "issued");
+  await evaluate("document.getElementById('refresh').click()");
+  await until("document.querySelector('.approval .state-text')?.textContent === 'consumed'");
   await evaluate("document.getElementById('forget-access').click()");
   await until("!document.getElementById('access-panel').hidden && !localStorage.getItem('aidfw-operator')");
   await command("Page.navigate", {url: dashboard});

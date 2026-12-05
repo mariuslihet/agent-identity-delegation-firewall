@@ -11,9 +11,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+from .holds import resource_holds
 from .inspection import (approval_page, audit_event, audit_page, compare_workflows, signed_approval_history,
-                         verify_workflow_evidence, workflow_directory, workflow_evidence, workflow_report)
+                         verify_workflow_evidence, workflow_directory, workflow_evidence, workflow_report, workspace_lockdown)
 from .policy import Refusal, canonical, describe, positive_int
+from .permission_controls import controls
+from .records import compare_record_versions, record_history, record_listing, record_name, record_version
+from .recovery import inspect_plan, recent_plans
 from .scenario import CASES, resume_scenario, run_scenario
 from .state import now_ms
 
@@ -24,7 +28,9 @@ ASSETS = {"/": ("index.html", "text/html"), "/style.css": ("style.css", "text/cs
 BODY_LIMIT = 65536
 EVIDENCE_LIMIT = 16 * 1024 * 1024
 OPERATOR_READS = {"/api/overview", "/api/workflow", "/api/workflow/evidence", "/api/workflow/compare", "/api/workflows", "/api/audit", "/api/audit/event",
-                  "/api/approvals", "/api/checkpoint", "/api/runtime", "/api/telemetry", "/api/policy/export"}
+                  "/api/approvals", "/api/checkpoint", "/api/runtime", "/api/telemetry", "/api/policy/export",
+                  "/api/records", "/api/record/history", "/api/record/version", "/api/record/compare",
+                  "/api/recovery/plans", "/api/recovery/plan", "/api/permission-controls"}
 DAY_MS = 86400000
 TELEMETRY_WINDOWS = {"24h": DAY_MS, "7d": 7 * DAY_MS, "30d": 30 * DAY_MS, "all": None}
 
@@ -84,7 +90,7 @@ def telemetry(db, window="all", *, overview_activity=False, compare=False):
             if score is not None:
                 series["scores"][("0–24", "25–49", "50–74", "75–100")[min(score // 25, 3)]] += 1
     for approval in db.execute("SELECT created,decided FROM approvals WHERE operator IS NOT NULL AND decided IS NOT NULL "
-                               "AND (? IS NULL OR decided>=?)", (start, start)):
+                               "AND status!='dismissed' AND (? IS NULL OR decided>=?)", (start, start)):
         elapsed = (approval["decided"] - approval["created"]) / 1000
         series = previous if compare and approval["decided"] < since else metrics
         series["latencies"]["Under 5 s" if elapsed < 5 else "5–30 s" if elapsed < 30 else "30 s or more"] += 1
@@ -140,9 +146,13 @@ def runtime_report(firewall, db):
         "setup": firewall.model_setup or {"status": "configured" if model else "needs_setup", "checks": []},
         "can_rescan": model is None and firewall.model_loader is not None,
         "last_probe": json.loads(row["entry"]) if row else None,
+        "lockdown": workspace_lockdown(db),
+        "resource_holds": resource_holds(db, now_ms())["active"],
         "policy": {"id": firewall.policy_id, "depth": firewall.max_depth, "ttl_ms": firewall.max_ttl,
                    "approval_ttl_ms": firewall.approval_ttl, "workflow_capabilities": firewall.max_capabilities,
                    "workflow_identities": firewall.max_run_identities, "workflow_actions": firewall.max_actions,
+                   "pending_approvals_per_identity": firewall.max_pending_approvals_per_identity,
+                   "pending_approvals_per_run": firewall.max_pending_approvals_per_run,
                    "blocked_combinations": [sorted(group) for group in firewall.blocked],
                    "roles": {name: describe(scopes) for name, scopes in firewall.roles.items()}},
         "keys": [dict(row) for row in db.execute(
@@ -155,6 +165,10 @@ def server_for(firewall, port=0):
     credential = firewall.state.operator_access()
     local_operator = firewall.state.local_operator()
     diagnostic_lock = threading.Lock()
+    agent_operations = {
+        "/api/agent/execute": firewall.execute, "/api/agent/delegate": firewall.delegate,
+        "/api/agent/cancel-approval": firewall.cancel_approval,
+    }
 
     def operator_payload(body, fields):
         keys = set(body)
@@ -242,6 +256,33 @@ def server_for(firewall, port=0):
                                     return
                             elif path == "/api/policy/export":
                                 result = {"policy_id": firewall.policy_id, "policy": json.loads(firewall.policy_document)}
+                            elif path == "/api/recovery/plans":
+                                limit = positive_int(int(query.get("limit", ["20"])[0]), "page size", 200)
+                                result = recent_plans(db, limit, now_ms())
+                            elif path == "/api/recovery/plan":
+                                result = inspect_plan(db, query["plan_id"][0], now_ms())
+                            elif path == "/api/permission-controls":
+                                timestamp = now_ms()
+                                result = {"identity_suspensions": controls(db, "identity_suspension", timestamp)["active"],
+                                          "step_up_rules": controls(db, "step_up_rule", timestamp)["active"]}
+                            elif path == "/api/records":
+                                limit = positive_int(int(query.get("limit", ["30"])[0]), "page size", 200)
+                                after = record_name(query["after"][0]) if "after" in query else ""
+                                result = record_listing(db, after, limit, query.get("search", [""])[0])
+                            elif path == "/api/record/history":
+                                target = record_name(query["target"][0])
+                                limit = positive_int(int(query.get("limit", ["30"])[0]), "page size", 200)
+                                before = positive_int(int(query.get("before", [str(2**63 - 1)])[0]), "record cursor", 2**63 - 1)
+                                result = record_history(db, target, before, limit)
+                            elif path in {"/api/record/compare", "/api/record/version"}:
+                                target = record_name(query["target"][0])
+                                if path.endswith("/version"):
+                                    revision = positive_int(int(query["revision"][0]), "record version", 2**63 - 1)
+                                    result = record_version(db, target, revision)
+                                else:
+                                    left, right = (positive_int(int(query[key][0]), "record version", 2**63 - 1)
+                                                   for key in ("left", "right"))
+                                    result = compare_record_versions(db, target, left, right)
                             else:
                                 limit = positive_int(int(query.get("limit", ["60"])[0]), "page size", 200)
                                 before = positive_int(int(query.get("before", [str(2**63 - 1)])[0]), "cursor", 2**63 - 1)
@@ -264,7 +305,7 @@ def server_for(firewall, port=0):
                                     firewall.expire_approvals(db, now_ms())
                                     result = approval_page(firewall, db, query.get("status", [None])[0], before, limit,
                                                            tier=query.get("tier", [None])[0], workflow=query.get("workflow", [None])[0],
-                                                           readiness=query.get("readiness", [None])[0],
+                                                           readiness=query.get("readiness", [None])[0], kind=query.get("kind", [None])[0],
                                                            due_minutes=int(query["due"][0]) if "due" in query else None)
                         self.reply(result)
                 except Refusal as error:
@@ -279,7 +320,7 @@ def server_for(firewall, port=0):
         def do_POST(self):
             path = urlsplit(self.path).path
             origin = self.headers.get("Origin")
-            agent = path in {"/api/agent/execute", "/api/agent/delegate"}
+            agent = agent_operations.get(path)
             header = self.headers.get("Authorization", "")
             if not self.host_allowed() or (origin and origin != "http://" + self.headers["Host"]):
                 self.reply({"error": "Dashboard authorization required."}, 403)
@@ -304,16 +345,56 @@ def server_for(firewall, port=0):
                 if agent:
                     if "token" in body:
                         raise ValueError("Supply the token in the authorization header.")
-                    operation = firewall.execute if path.endswith("/execute") else firewall.delegate
-                    result = operation(header[7:], **body)
-                    status = {"denied": 403, "approval_required": 409}.get(result["status"], 200)
+                    result = agent(header[7:], **body)
+                    status = 429 if result.get("code") == "APPROVAL_QUEUE_LIMIT" else {
+                        "denied": 403, "approval_required": 409,
+                    }.get(result["status"], 200)
                     self.reply(result, status)
                     return
                 if path == "/api/approval":
                     action = operator_payload(body, {"id", "decision"})
                     result = firewall.decide_approval(action["id"], action["decision"], action["operator"])
+                elif path == "/api/approval/withdraw":
+                    result = firewall.withdraw_approval(**operator_payload(body, {"approval_id", "reason"}))
+                elif path == "/api/approval/dismiss":
+                    result = firewall.dismiss_approval(**operator_payload(body, {"approval_id", "reason"}))
+                elif path == "/api/record/restore":
+                    fields = {"target", "revision", "expected_revision", "confirmation", "reason"}
+                    result = firewall.restore_record(**operator_payload(body, fields))
+                elif path == "/api/recovery/prepare":
+                    fields = set(body) - {"operator"}
+                    if "reason" not in fields or fields - {"reason", "items", "checkpoint", "targets", "duration_minutes"}:
+                        raise ValueError("Invalid recovery plan.")
+                    result = firewall.prepare_recovery(**operator_payload(body, fields))
+                elif path == "/api/recovery/apply":
+                    result = firewall.apply_recovery(**operator_payload(body, {"plan_id", "confirmation"}))
+                elif path == "/api/recovery/cancel":
+                    result = firewall.cancel_recovery(**operator_payload(body, {"plan_id", "reason"}))
+                elif path == "/api/permissions/suspend":
+                    fields = set(body) - {"operator"}
+                    if not {"identity_id", "reason"} <= fields <= {"identity_id", "reason", "duration_minutes"}:
+                        raise ValueError("Invalid identity suspension.")
+                    result = firewall.suspend_identity(**operator_payload(body, fields))
+                elif path == "/api/permissions/step-up":
+                    fields = set(body) - {"operator"}
+                    if not {"target", "reason"} <= fields <= {
+                        "target", "reason", "verb", "subtree", "role", "duration_minutes", "operation"
+                    }:
+                        raise ValueError("Invalid step-up rule.")
+                    result = firewall.create_step_up_rule(**operator_payload(body, fields))
+                elif path == "/api/permissions/release":
+                    result = firewall.release_permission_control(**operator_payload(body, {"control_type", "control_id", "reason"}))
+                elif path == "/api/workspace/lockdown":
+                    result = firewall.set_workspace_lockdown(**operator_payload(body, {"enabled", "reason"}))
+                elif path == "/api/resource-hold":
+                    fields = {"target", "verb", "subtree", "duration_minutes", "reason"}
+                    result = firewall.create_resource_hold(**operator_payload(body, fields))
+                elif path == "/api/resource-hold/release":
+                    result = firewall.release_resource_hold(**operator_payload(body, {"hold_id", "reason"}))
                 elif path == "/api/workflow/control":
                     result = firewall.set_workflow_state(**operator_payload(body, {"workflow", "run", "state", "reason"}))
+                elif path == "/api/workflow/budget":
+                    result = firewall.set_workflow_budget(**operator_payload(body, {"workflow", "run", "limit", "reason"}))
                 elif path == "/api/workflow/note":
                     result = firewall.add_workflow_note(**operator_payload(body, {"workflow", "run", "note"}))
                 elif path == "/api/workflow/watch":

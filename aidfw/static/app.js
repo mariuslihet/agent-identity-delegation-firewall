@@ -7,7 +7,7 @@ const make = (tag, text, className) => {
   if (className) node.className = className;
   return node;
 };
-const names = {overview: "Overview", workflows: "Workflows", approvals: "Approvals", scenarios: "Scenario lab", "policy-lab": "Policy lab",
+const names = {overview: "Overview", workflows: "Workflows", records: "Records", approvals: "Approvals", scenarios: "Scenario lab", "policy-lab": "Policy lab",
   audit: "Audit ledger", telemetry: "Telemetry", runtime: "Runtime & policy"};
 const fragment = location.hash.slice(1);
 const credentialFormat = /^[A-Za-z0-9_-]{43}$/;
@@ -41,6 +41,7 @@ let snapshot;
 let selectedRun = sessionStorage.getItem("aidfw-workflow") || "";
 let chainRequest = 0;
 let workflowControl;
+let workspaceLockdown;
 let workflowIdentities = [];
 let auditScope = "";
 let auditSequence = "";
@@ -49,6 +50,13 @@ let nextWorkflow, nextApproval, nextAudit;
 const listVersions = {workflows: 0, approvals: 0, audit: 0, telemetry: 0};
 let auditEvents = [];
 let previewVersion = 0;
+let recordTarget = "";
+let recordsSearch = "";
+let currentRecord, viewedRecord, nextRecord, nextRecordVersion;
+const recordRequests = {directory: 0, history: 0, content: 0, comparison: 0};
+let activeRecovery;
+let recoveryRequest = 0;
+let recoveryListRequest = 0;
 
 function message(value) {
   byId("status").textContent = value;
@@ -170,6 +178,10 @@ function route(fragment) {
     const sequence = filters.get("sequence");
     auditSequence = sequence && /^[1-9][0-9]{0,18}$/.test(sequence) ? sequence : "";
   }
+  if (view === "records") {
+    const target = new URLSearchParams(query).get("target");
+    recordTarget = target?.startsWith("record:") && target.length <= 400 ? target : "";
+  }
   return view;
 }
 
@@ -243,6 +255,13 @@ function paintChart() {
   byId("activity-empty").hidden = data.some((day) => day.allowed || day.attention);
 }
 
+function approvalTitle(snapshot, fallback) {
+  const delegation = snapshot?.delegation_request;
+  if (delegation) return "Delegate to " + delegation.child.agent + " · " + delegation.role;
+  const scope = snapshot?.requested_scope;
+  return scope ? readable(scope.action) + " " + scope.resource : fallback;
+}
+
 function showOverview() {
   const {totals, runs, integrity, events, approvals} = snapshot;
   byId("integrity").textContent = integrity.valid ? "Verified" : "Review required";
@@ -255,10 +274,9 @@ function showOverview() {
   byId("overview-workflows").replaceChildren(...runs.slice(0, 5).map((item) => workflowRow(item, false)));
   byId("overview-workflows-empty").hidden = Boolean(runs.length);
   const inbox = approvals.filter((item) => item.status === "pending").slice(0, 5).map((item) => {
-    const target = item.snapshot?.requested_scope;
     const row = make("div", undefined, "inbox-item");
     const title = make("div");
-    title.append(make("strong", target ? readable(target.action) + " · " + target.resource : "Approval request"),
+    title.append(make("strong", approvalTitle(item.snapshot, "Approval request")),
       make("small", "Expires " + date(item.expires)));
     row.append(title, stateText(item.snapshot?.tier || "pending"));
     return row;
@@ -322,6 +340,9 @@ function showIdentityLifecycle() {
     } else if (identity.exp <= now) {
       state = "expired";
       label = "Expired";
+    } else if (identity.suspended || identity.suspension_inherited) {
+      state = "suspended";
+      label = identity.suspended ? "Suspended directly" : "Suspended through ancestor";
     } else if (identity.exp - now <= 300000) {
       state = "soon";
       label = "Expires soon";
@@ -350,6 +371,7 @@ async function showChain() {
   if (workflowControl?.run !== run || workflowControl?.workflow !== workflow) {
     byId("workflow-note").value = "";
     byId("identity-state").value = "";
+    byId("workflow-budget-reason").value = "";
   }
   workflowControl = control && {workflow, run, state: control.state, watched: report.watched};
   workflowIdentities = entries;
@@ -364,6 +386,13 @@ async function showChain() {
   byId("watch-workflow").textContent = report?.watched ? "Remove from watchlist" : "Watch workflow";
   byId("workflow").replaceChildren(...(selectedRun ? [new Option(workflow, selectedRun)] : []));
   byId("workflow-control").hidden = !control;
+  byId("workflow-budget").hidden = !control;
+  if (report) {
+    const {used, limit} = report.budget;
+    byId("workflow-budget-limit").value = limit ?? "";
+    byId("workflow-budget-status").textContent = count.format(used) +
+      (limit === null ? " successful calls · No limit" : " of " + count.format(limit) + " successful calls used");
+  }
   byId("workflow-label").textContent = control ? workflow + " · " + run : "Select a workflow to inspect.";
   const workflowState = byId("workflow-state-text");
   workflowState.hidden = !control;
@@ -387,6 +416,8 @@ async function showChain() {
       if (entry.revoked) headline.append(stateText("revoked"));
       else if (entry.revocation_inherited) headline.append(stateText("ancestor_revoked"));
       else if (entry.exp <= Date.now()) headline.append(stateText("expired"));
+      else if (entry.suspended) headline.append(stateText("suspended"));
+      else if (entry.suspension_inherited) headline.append(stateText("ancestor_suspended"));
       if (entry.provenance_marked) headline.append(stateText("untrusted"));
       row.append(headline, detail("Scope and attenuation", {
         identity: entry.id, instance: entry.instance, session: entry.session_id,
@@ -424,7 +455,7 @@ async function showApprovals(before) {
   const query = new URLSearchParams({limit: "30"});
   const status = byId("approval-status").value;
   if (status) query.set("status", status);
-  for (const filter of ["workflow", "tier", "readiness", "due"]) {
+  for (const filter of ["workflow", "tier", "readiness", "due", "kind"]) {
     const value = byId("approval-" + filter).value.trim();
     if (value) query.set(filter, value);
   }
@@ -436,9 +467,13 @@ async function showApprovals(before) {
     const row = make("article", undefined, "approval");
     const head = make("div", undefined, "approval-head");
     const title = make("div");
-    const target = item.snapshot?.requested_scope;
-    title.append(make("strong", target ? target.action + " " + target.resource : "Approval integrity needs review"),
+    const delegation = item.snapshot?.delegation_request;
+    title.append(make("strong", approvalTitle(item.snapshot, "Approval integrity needs review")),
       make("small", "Expires " + date(item.expires) + " · " + (item.snapshot?.tier || "unverified") + " impact"));
+    if (delegation) {
+      title.append(make("small", delegation.granted_scopes.length + " granted scopes · Requested lifetime " +
+        delegation.requested_ttl_ms / 1000 + " s"));
+    }
     if (item.snapshot?.binding) {
       const {workflow, run} = item.snapshot.binding;
       const link = make("a", "Open workflow");
@@ -447,9 +482,10 @@ async function showApprovals(before) {
     }
     head.append(title, stateText(item.status));
     row.append(head);
-    if (item.review_state === "paused" || item.review_state === "stale") {
-      row.append(make("small", item.review_state === "paused" ? "Workflow paused" : "Workflow state changed. Request fresh approval."));
-    }
+    const reviewNotes = {paused: "Workflow paused", locked: "Workspace locked", held: "Resource on hold", suspended: "Identity branch suspended",
+      stale: "A control changed. Request fresh approval."};
+    if (reviewNotes[item.review_state]) row.append(make("small", reviewNotes[item.review_state]));
+    if (item.snapshot?.step_up_rules?.length) row.append(make("small", "Scoped permission rules require this approval."));
     if (item.snapshot?.assessment?.rationale) row.append(make("small", item.snapshot.assessment.rationale));
     row.append(detail("Review approval context", item));
     if (item.status === "pending" && item.integrity === "verified") {
@@ -467,6 +503,31 @@ async function showApprovals(before) {
         actions.append(button);
       }
       row.append(actions);
+    }
+    const close = {approved: ["withdraw", "Withdraw approval", "withdrawn"],
+      pending: ["dismiss", "Dismiss request", "dismissed"]}[item.status];
+    if (close && item.integrity === "verified") {
+      const [action, title, outcome] = close;
+      const panel = make("details");
+      const form = make("form");
+      const label = make("label", "Reason");
+      const reason = make("input");
+      reason.required = true;
+      reason.maxLength = 500;
+      label.append(reason);
+      const submit = make("button", title, "button danger");
+      submit.type = "submit";
+      form.append(label, submit);
+      form.addEventListener("submit", (event) => {
+        event.preventDefault();
+        void act(submit, async () => {
+          const result = await request("/api/approval/" + action, {approval_id: item.id, reason: reason.value.trim()});
+          message(result.constraint || "Approval " + outcome + ".");
+          if (result.status === outcome) await refresh();
+        });
+      });
+      panel.append(make("summary", title), form);
+      row.append(panel);
     }
     byId("queue").append(row);
   }
@@ -585,6 +646,147 @@ function facts(id, entries) {
   byId(id).replaceChildren(...entries.flatMap(([label, value]) => [make("dt", label), make("dd", value)]));
 }
 
+async function loadRecords(after) {
+  const version = ++recordRequests.directory;
+  const query = new URLSearchParams({limit: "30"});
+  if (!after) recordsSearch = byId("record-search").value.trim();
+  if (recordsSearch) query.set("search", recordsSearch);
+  if (after) query.set("after", after);
+  const report = await request("/api/records?" + query);
+  if (version !== recordRequests.directory) return;
+  const list = byId("record-list");
+  if (!after) list.replaceChildren();
+  for (const item of report.records) {
+    const link = make("a", item.resource);
+    link.href = "#records?" + new URLSearchParams({target: item.resource});
+    list.append(cells(link, item.deleted ? "Deleted" : "Present"));
+  }
+  nextRecord = report.next_after;
+  byId("more-records").hidden = !nextRecord;
+  byId("records-empty").hidden = Boolean(list.children.length);
+}
+
+async function loadRecordHistory(before) {
+  const version = ++recordRequests.history;
+  const panel = byId("record-history");
+  const rows = byId("record-versions");
+  const left = byId("record-compare-left"), right = byId("record-compare-right");
+  if (!before) {
+    ++recordRequests.content;
+    ++recordRequests.comparison;
+    currentRecord = viewedRecord = null;
+    panel.hidden = true;
+    byId("record-content").hidden = true;
+    byId("record-restore-form").reset();
+    byId("record-diff").replaceChildren();
+    rows.replaceChildren();
+    left.replaceChildren();
+    right.replaceChildren();
+  }
+  if (!recordTarget) return;
+  const query = new URLSearchParams({target: recordTarget});
+  if (before) query.set("before", before);
+  const report = await request("/api/record/history?" + query);
+  if (version !== recordRequests.history) return;
+  if (before && currentRecord?.revision !== report.current.revision) {
+    message("The record changed. Review its latest version.");
+    await loadRecordHistory();
+    return;
+  }
+  currentRecord = report.current;
+  const {revision, deleted, resource} = currentRecord;
+  byId("record-history-title").textContent = resource;
+  byId("record-history-summary").textContent = revision
+    ? (deleted ? "Deleted" : "Present") + " · Current revision " + revision
+    : "This pre-existing record will enter version history on its next successful write or delete.";
+  for (const item of report.versions) {
+    const open = make("button", "#" + item.revision, "table-link");
+    open.type = "button";
+    open.addEventListener("click", () => { void act(open, () => loadRecordContent(resource, item.revision)); });
+    const audit = make("a", "Open event");
+    audit.href = auditFragment("", item.revision);
+    rows.append(cells(open, readable(item.action), date(item.at), audit));
+    const label = "#" + item.revision + " · " + readable(item.action);
+    left.add(new Option(label, item.revision));
+    right.add(new Option(label, item.revision));
+  }
+  if (!before && left.options.length > 1) left.selectedIndex = 1;
+  byId("record-compare-form").hidden = left.options.length < 2;
+  nextRecordVersion = report.next_before;
+  byId("more-record-versions").hidden = !nextRecordVersion;
+  panel.hidden = false;
+}
+
+async function loadRecordContent(target, revision) {
+  const version = ++recordRequests.content;
+  const expected = currentRecord?.revision;
+  viewedRecord = null;
+  const restore = byId("record-restore-form");
+  restore.hidden = true;
+  const report = await request("/api/record/version?" + new URLSearchParams({target, revision}));
+  if (version !== recordRequests.content || currentRecord?.revision !== expected) return;
+  viewedRecord = {...report, expectedRevision: expected};
+  byId("record-content-title").textContent = "Revision #" + revision;
+  byId("record-content-digest").textContent = report.content_sha256 ? "Content fingerprint " + report.content_sha256 : "";
+  byId("record-content-text").textContent = report.content ?? "";
+  byId("record-content-text").hidden = report.deleted;
+  byId("record-content-deleted").hidden = !report.deleted;
+  byId("record-content").hidden = false;
+  restore.reset();
+  restore.hidden = report.deleted || revision === expected;
+}
+
+async function loadRecoveryList() {
+  const version = ++recoveryListRequest;
+  const report = await request("/api/recovery/plans");
+  if (version !== recoveryListRequest) return;
+  const select = byId("recent-recovery-plans");
+  select.replaceChildren(new Option("Select a plan", ""), ...report.plans.map((plan) =>
+    new Option(plan.reason + " · " + readable(plan.status), plan.plan_id)));
+  if (report.plans.some((plan) => plan.plan_id === activeRecovery?.plan_id)) select.value = activeRecovery.plan_id;
+}
+
+async function inspectRecovery(planId) {
+  const version = ++recoveryRequest;
+  activeRecovery = null;
+  byId("recovery-review").hidden = true;
+  const plan = await request("/api/recovery/plan?" + new URLSearchParams({plan_id: planId}));
+  if (version !== recoveryRequest) return;
+  activeRecovery = plan;
+  byId("recovery-plan-id").value = plan.plan_id;
+  const select = byId("recent-recovery-plans");
+  select.value = Array.from(select.options).some((option) => option.value === plan.plan_id) ? plan.plan_id : "";
+  byId("recovery-review-title").textContent = "Plan " + plan.plan_id;
+  const status = plan.status === "prepared" ? (plan.ready ? "Ready to apply" : "Blocked") : readable(plan.status);
+  byId("recovery-review-status").textContent = status + " · " + plan.reason +
+    (plan.status === "prepared" ? " · Expires " + date(plan.expires) : "");
+  const links = byId("recovery-review-links");
+  links.replaceChildren();
+  for (const [label, sequence] of [["Signed plan", plan.audit_sequence], ["Source checkpoint", plan.checkpoint],
+    [plan.status === "cancelled" ? "Signed cancellation" : "Signed receipt", plan.outcome?.audit_sequence]]) {
+    if (!sequence) continue;
+    const link = make("a", label);
+    link.href = auditFragment("", sequence);
+    links.append(link);
+  }
+  const checks = new Map((plan.checks || []).map((item) => [item.resource, item]));
+  const receipts = new Map((plan.outcome?.results || []).map((item) => [item.resource, item]));
+  const rows = plan.items.map((item) => {
+    const link = make("a", item.resource);
+    link.href = "#records?" + new URLSearchParams({target: item.resource});
+    const check = checks.get(item.resource), receipt = receipts.get(item.resource);
+    const result = receipt ? (receipt.changed ? "Restored as #" : "Unchanged at #") + receipt.revision
+      : check ? check.constraint || (check.status === "ready" ? "Ready to restore" : "Already current") : readable(plan.status);
+    return cells(link, "#" + item.source_revision, "#" + item.expected_revision, result);
+  });
+  byId("recovery-review-items").replaceChildren(...rows);
+  byId("recovery-apply-form").reset();
+  byId("recovery-apply-form").hidden = !plan.ready;
+  byId("recovery-cancel-form").reset();
+  byId("recovery-cancel").hidden = plan.status !== "prepared";
+  byId("recovery-review").hidden = false;
+}
+
 function updatePreviewFields() {
   const verb = byId("preview-verb").value;
   byId("preview-byte-field").hidden = verb !== "read";
@@ -637,7 +839,8 @@ function showPreview(result) {
     panel.append(make("p", result.constraint), make("p", result.remediation, "empty"));
   } else {
     const explanation = {
-      approval_expected: "Known policy requires operator approval.",
+      approval_expected: result.step_up_rules?.length ? "Scoped permission rules require operator approval."
+        : "Known policy requires operator approval.",
       model_review_needed: "Scope checks passed. A live request still needs a model assessment.",
       eligible: "Known checks passed. A live request still needs valid credentials and a fresh nonce.",
     };
@@ -679,6 +882,13 @@ function showComparison(report) {
 
 async function showRuntime() {
   const report = await request("/api/runtime");
+  showResourceHolds(report.resource_holds);
+  workspaceLockdown = report.lockdown.enabled;
+  byId("lockdown-status").textContent = (workspaceLockdown ? "Workspace locked" : "Agent activity enabled") +
+    (report.lockdown.reason ? " · " + report.lockdown.reason : "");
+  const lockdownButton = byId("lockdown-submit");
+  lockdownButton.textContent = workspaceLockdown ? "Resume agent activity" : "Lock workspace";
+  lockdownButton.disabled = false;
   const model = report.model;
   const setup = report.setup;
   const setupMessage = {detected: "Ollama and the pinned model were found. Run a diagnostic to verify inference.",
@@ -704,6 +914,8 @@ async function showRuntime() {
     ["Delegation depth", policy.depth], ["Identity lifetime", policy.ttl_ms / 1000 + " s"],
     ["Approval lifetime", policy.approval_ttl_ms / 1000 + " s"], ["Workflow identities", policy.workflow_identities],
     ["Workflow capabilities", policy.workflow_capabilities], ["Workflow actions", policy.workflow_actions],
+    ["Pending approvals per identity", policy.pending_approvals_per_identity],
+    ["Pending approvals per run", policy.pending_approvals_per_run],
     ["Policy digest", policy.id],
   ]);
   byId("role-capabilities").replaceChildren(...Object.entries(policy.roles).map(([name, scopes]) => {
@@ -723,6 +935,38 @@ async function showRuntime() {
   } else {
     byId("model-diagnostic").textContent = "No diagnostic recorded.";
   }
+}
+
+function showResourceHolds(holds) {
+  const panel = byId("active-holds");
+  panel.replaceChildren();
+  for (const hold of holds) {
+    const section = make("article", undefined, "approval");
+    const title = make("h3", hold.resource + (hold.subtree ? " and child paths" : ""));
+    const terms = [hold.action || "All actions", hold.expires === null ? "Until released" : "Expires " + date(hold.expires)];
+    const details = make("details");
+    const form = make("form");
+    const label = make("label", "Reason for releasing the hold");
+    const reason = make("input");
+    reason.required = true;
+    reason.maxLength = 500;
+    label.append(reason);
+    const submit = make("button", "Release hold", "button secondary");
+    submit.type = "submit";
+    form.append(label, submit);
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      void act(submit, async () => {
+        const result = await request("/api/resource-hold/release", {hold_id: hold.hold_id, reason: reason.value.trim()});
+        message(result.constraint || "Resource hold released.");
+        await showRuntime();
+      });
+    });
+    details.append(make("summary", "Release hold"), form);
+    section.append(title, make("p", terms.join(" · ")), make("p", hold.reason + " · " + hold.operator), details);
+    panel.append(section);
+  }
+  if (!holds.length) panel.append(empty("No active resource holds."));
 }
 
 function showScenario(result) {
@@ -760,6 +1004,11 @@ async function loadView() {
   try {
     if (view === "overview" && snapshot) showOverview();
     if (view === "workflows") await loadWorkflows();
+    if (view === "records") {
+      const currentPlan = activeRecovery?.plan_id;
+      await Promise.all([loadRecords(), loadRecordHistory(), loadRecoveryList(),
+        currentPlan ? inspectRecovery(currentPlan) : Promise.resolve()]);
+    }
     if (view === "approvals") await showApprovals();
     if (view === "audit") await loadAudit();
     if (view === "policy-lab") await loadPolicyLab();
@@ -939,6 +1188,171 @@ byId("copy-workflow-link").addEventListener("click", async () => {
   }
 });
 byId("approval-status").addEventListener("change", () => { void act(null, () => showApprovals()); });
+byId("record-search-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  void act(event.submitter, () => loadRecords());
+});
+byId("more-records").addEventListener("click", (event) => {
+  void act(event.currentTarget, () => loadRecords(nextRecord));
+});
+byId("more-record-versions").addEventListener("click", (event) => {
+  void act(event.currentTarget, () => loadRecordHistory(nextRecordVersion));
+});
+byId("record-compare-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  if (!currentRecord) return;
+  const version = ++recordRequests.comparison;
+  const panel = byId("record-diff");
+  const left = byId("record-compare-left").value, right = byId("record-compare-right").value;
+  if (left === right) {
+    panel.replaceChildren(empty("Select two different revisions."));
+    return;
+  }
+  const query = new URLSearchParams({target: currentRecord.resource, left, right});
+  void act(event.submitter, async () => {
+    const report = await request("/api/record/compare?" + query);
+    if (version !== recordRequests.comparison) return;
+    const summary = report.left.deleted !== report.right.deleted
+      ? "The record " + (report.right.deleted ? "was deleted" : "is present in the later revision") + "."
+      : "";
+    panel.replaceChildren();
+    if (summary) panel.append(make("p", summary));
+    panel.append(report.diff.length ? make("pre", report.diff.join("\n")) : empty("There are no text changes."));
+  });
+});
+byId("record-restore-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  if (!currentRecord || !viewedRecord) return;
+  const requestBody = {
+    target: currentRecord.resource, expected_revision: viewedRecord.expectedRevision, revision: viewedRecord.revision,
+    reason: byId("record-restore-reason").value.trim(), confirmation: byId("record-restore-confirm").value.trim()
+  };
+  void act(event.submitter, async () => {
+    const result = await request("/api/record/restore", requestBody);
+    message(result.constraint || (result.status === "restored" ? "Record restored as revision #" + result.revision + "." : "The record already has this content."));
+    if (result.status === "restored" && currentRecord?.resource === result.resource) {
+      await Promise.all([loadRecords(), loadRecordHistory()]);
+    }
+  });
+});
+byId("recovery-mode").addEventListener("change", () => {
+  const checkpoint = byId("recovery-mode").value === "checkpoint";
+  const number = byId("recovery-checkpoint");
+  number.hidden = number.disabled = !checkpoint;
+  number.required = checkpoint;
+  byId("recovery-checkpoint-label").hidden = !checkpoint;
+  byId("recovery-selection-label").textContent = checkpoint ? "One record resource per line"
+    : "One record and revision per line, separated by a vertical bar";
+  byId("recovery-selection").placeholder = checkpoint ? "record:workspace/catalogue/item" : "record:workspace/catalogue/item | 42";
+});
+byId("recovery-prepare-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const lines = byId("recovery-selection").value.split("\n").map((line) => line.trim()).filter(Boolean);
+  const input = {
+    reason: byId("recovery-reason").value.trim(),
+    duration_minutes: byId("recovery-minutes").valueAsNumber
+  };
+  void act(event.submitter, async () => {
+    if (byId("recovery-mode").value === "checkpoint") {
+      input.checkpoint = byId("recovery-checkpoint").valueAsNumber;
+      if (!Number.isSafeInteger(input.checkpoint)) throw new Error("Enter a valid signed audit sequence.");
+      input.targets = lines;
+    } else {
+      input.items = lines.map((line) => {
+        const [target, revision, extra] = line.split("|").map((part) => part.trim());
+        const number = Number(revision);
+        if (extra !== undefined || !target || !/^[1-9][0-9]*$/.test(revision) || !Number.isSafeInteger(number)) {
+          throw new Error("Use one record and revision per line, separated by a vertical bar.");
+        }
+        return {target, revision: number};
+      });
+    }
+    const result = await request("/api/recovery/prepare", input);
+    message(result.constraint || "Recovery plan prepared.");
+    if (result.status === "prepared") await Promise.all([loadRecoveryList(), inspectRecovery(result.plan_id)]);
+  });
+});
+byId("recent-recovery-plans").addEventListener("change", (event) => {
+  const selected = event.currentTarget.value;
+  if (selected) void act(null, () => inspectRecovery(selected));
+});
+byId("recovery-inspect-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  void act(event.submitter, () => inspectRecovery(byId("recovery-plan-id").value.trim()));
+});
+byId("recovery-apply-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  if (!activeRecovery?.ready) return;
+  const plan = activeRecovery.plan_id;
+  const confirmation = byId("recovery-confirm").value.trim();
+  void act(event.submitter, async () => {
+    const result = await request("/api/recovery/apply", {plan_id: plan, confirmation});
+    const applied = ["applied", "already_applied"].includes(result.status);
+    message(result.constraint || (applied ? "Recovery plan applied." : "Review the recovery outcome."));
+    if (activeRecovery?.plan_id === plan) await inspectRecovery(plan);
+    await loadRecoveryList();
+    if (applied) await Promise.all([loadRecords(), loadRecordHistory()]);
+  });
+});
+byId("recovery-cancel-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  if (activeRecovery?.status !== "prepared") return;
+  const plan = activeRecovery.plan_id;
+  const reason = byId("recovery-cancel-reason").value.trim();
+  void act(event.submitter, async () => {
+    const result = await request("/api/recovery/cancel", {plan_id: plan, reason});
+    message(result.constraint || "Recovery plan cancelled.");
+    if (activeRecovery?.plan_id === plan) await inspectRecovery(plan);
+    await loadRecoveryList();
+  });
+});
+byId("workflow-budget-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  if (!workflowControl) return;
+  const {workflow, run} = workflowControl;
+  if (selectedRun !== workflow + "/" + run) return;
+  const amount = byId("workflow-budget-limit"), reason = byId("workflow-budget-reason");
+  const limit = amount.value === "" ? null : amount.valueAsNumber;
+  void act(event.submitter, async () => {
+    const result = await request("/api/workflow/budget", {workflow, run, limit, reason: reason.value.trim()});
+    message(result.constraint || "Tool call budget saved.");
+    if (!result.constraint && selectedRun === workflow + "/" + run) {
+      reason.value = "";
+      await showChain();
+    }
+  });
+});
+byId("lockdown-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  if (workspaceLockdown === undefined) return;
+  const reason = byId("lockdown-reason");
+  void act(event.submitter, async () => {
+    const result = await request("/api/workspace/lockdown", {enabled: !workspaceLockdown, reason: reason.value.trim()});
+    message(result.constraint || (result.enabled ? "Workspace locked." : "Agent activity resumed."));
+    if (!result.constraint) {
+      reason.value = "";
+      await showRuntime();
+    }
+  });
+});
+byId("resource-hold-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const form = event.currentTarget, duration = byId("hold-minutes");
+  const input = {
+    target: byId("hold-target").value.trim(), verb: byId("hold-action").value || null,
+    subtree: byId("hold-subtree").checked,
+    duration_minutes: duration.value === "" ? null : duration.valueAsNumber,
+    reason: byId("hold-reason").value.trim()
+  };
+  void act(event.submitter, async () => {
+    const result = await request("/api/resource-hold", input);
+    message(result.constraint || "Resource hold placed.");
+    if (result.status === "held") {
+      form.reset();
+      await showRuntime();
+    }
+  });
+});
 byId("telemetry-window").addEventListener("change", () => { void act(null, loadTelemetry); });
 byId("telemetry-compare").addEventListener("change", () => { void act(null, loadTelemetry); });
 byId("identity-state").addEventListener("change", showIdentityLifecycle);

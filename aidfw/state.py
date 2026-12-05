@@ -62,6 +62,10 @@ CREATE TABLE IF NOT EXISTS effective (
   PRIMARY KEY (workflow, run, scope)
 );
 CREATE TABLE IF NOT EXISTS audit (seq INTEGER PRIMARY KEY, entry TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS record_versions (
+  revision INTEGER PRIMARY KEY REFERENCES audit(seq), resource TEXT NOT NULL, content TEXT
+);
+CREATE INDEX IF NOT EXISTS record_versions_resource ON record_versions(resource,revision);
 INSERT OR IGNORE INTO metadata VALUES ('exported', '0');
 """
 ZERO_HASH = "0" * 64
@@ -249,16 +253,19 @@ class State:
         events = [json.loads(item["entry"]) for item in db.execute(
             "SELECT entry FROM audit WHERE json_extract(entry,'$.data.approval_id')=? ORDER BY seq", (row["id"],),
         )]
+        operation = snapshot.get("approval_kind", "execute")
         created = any(
-            event["event"] == "execute"
+            operation in ("execute", "delegate") and event["event"] == operation
             and event["data"].get("status") == "approval_required"
             and event["data"].get("expires") == row["expires"]
             and event["data"].get("approval_created", row["created"]) == row["created"]
             and all(event["data"].get(name) == value for name, value in snapshot.items())
             for event in events
         )
-        decisions = [event for event in events if event["event"] in {"approval_decision", "approval_expired"}
-                     and (event["event"] == "approval_expired" or event["data"].get("status") in {"approved", "denied"})]
+        transitions = {"approval_decision": {"approved", "denied"}, "approval_withdrawn": {"withdrawn"},
+                       "approval_dismissed": {"dismissed"}, "approval_cancelled": {"cancelled"}}
+        decisions = [event for event in events if event["event"] == "approval_expired"
+                     or event["data"].get("status") in transitions.get(event["event"], ())]
         status = "pending"
         operator = decided = None
         for event in decisions:
@@ -269,7 +276,8 @@ class State:
                     decided = event["at"]
             else:
                 status, operator, decided = data["status"], data["operator"], data["decided"]
-        consumed = any(event["event"] == "execute" and event["data"].get("status") == "allowed" for event in events)
+        success = "issued" if operation == "delegate" else "allowed"
+        consumed = any(event["event"] == operation and event["data"].get("status") == success for event in events)
         if consumed:
             status = "consumed"
         time_matches = row["decided"] == decided or (
@@ -310,6 +318,7 @@ class State:
         key_id, signature = self.sign(db, body["hash"].encode("ascii"))
         row = dict(body, key_id=key_id, signature=signature)
         db.execute("INSERT INTO audit VALUES (?,?)", (row["seq"], canonical(row)))
+        return row["seq"]
 
     def inspect_audit(self, db, repair=False, anchor=None):
         try:

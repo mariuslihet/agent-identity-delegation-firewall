@@ -83,6 +83,7 @@ main:focus { outline: none }
 .feed-item strong, .inbox-item strong, .table-label { font-size: .88rem; overflow-wrap: anywhere }
 .feed-item small, .inbox-item small, .table-id { color: var(--muted); display: block; font-size: .76rem; overflow-wrap: anywhere }
 .table-wrap { overflow: auto; padding: 0 1px }
+#record-history-title, #record-content-digest, #record-list a { overflow-wrap: anywhere }
 table { width: 100%; border-collapse: collapse; text-align: left; min-width: 430px }
 th { background: #f6f8fc; color: #435773; font-size: .72rem; text-transform: uppercase; letter-spacing: .05em }
 td, th { border-top: 1px solid #e7edf5; padding: .63rem .8rem }

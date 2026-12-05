@@ -8,9 +8,12 @@ from pathlib import Path
 from .discovery import detect_model
 from .firewall import DEFAULT_POLICY, Firewall
 from .inspection import verify_workflow_evidence, workflow_evidence, workflow_report
-from .policy import LOCAL_ENDPOINT, Refusal
+from .permission_controls import controls
+from .policy import LOCAL_ENDPOINT, Refusal, positive_int
+from .records import compare_record_versions, record_history, record_listing, record_name, record_version
+from .recovery import inspect_plan, recent_plans
 from .scenario import CASES, resume_scenario, run_scenario
-from .state import private_file
+from .state import now_ms, private_file
 
 
 def configuration(directory):
@@ -83,6 +86,82 @@ def build_parser():
     control.add_argument("desired_state", choices=("active", "paused"), metavar="STATE")
     control.add_argument("--operator", help="Override the local operator ID")
     control.add_argument("--reason", required=True)
+    lockdown = sub.add_parser("workspace-lockdown", help="Suspend or resume agent activity")
+    lockdown.add_argument("action", choices=("lock", "resume"))
+    lockdown.add_argument("--reason", required=True)
+    budget = sub.add_parser("workflow-budget", help="Set a run's total successful tool call limit")
+    budget.add_argument("workflow")
+    budget.add_argument("run")
+    budget.add_argument("--limit", type=int, help="Omit to remove the limit")
+    budget.add_argument("--reason", required=True)
+    withdraw = sub.add_parser("withdraw-approval", help="Withdraw an approved request before it is used")
+    withdraw.add_argument("approval_id")
+    withdraw.add_argument("--reason", required=True)
+    dismiss = sub.add_parser("dismiss-approval", help="Close a pending request and allow it to be submitted again")
+    dismiss.add_argument("approval_id")
+    dismiss.add_argument("--reason", required=True)
+    cancel = sub.add_parser("cancel-approval", help="Cancel a pending request using its scoped agent token")
+    cancel.add_argument("request", help="Request JSON file, or - for stdin")
+    hold = sub.add_parser("resource-hold", help="Block tool calls for a resource")
+    hold.add_argument("target")
+    hold.add_argument("--verb", choices=("read", "write", "delete", "execute"))
+    hold.add_argument("--subtree", action="store_true")
+    hold.add_argument("--minutes", type=int, help="Omit to keep the hold in place until released")
+    hold.add_argument("--reason", required=True)
+    release = sub.add_parser("release-resource-hold", help="Release an active resource hold")
+    release.add_argument("hold_id")
+    release.add_argument("--reason", required=True)
+    sub.add_parser("resource-holds", help="List active resource holds")
+    records = sub.add_parser("records", help="List local records and deleted records with saved history")
+    records.add_argument("--search", default="")
+    records.add_argument("--after")
+    records.add_argument("--limit", type=int, default=30)
+    history = sub.add_parser("record-history", help="List the signed versions of a record")
+    history.add_argument("target")
+    history.add_argument("--before", type=int, default=2**63 - 1)
+    history.add_argument("--limit", type=int, default=30)
+    version = sub.add_parser("record-version", help="Read verified historical record content")
+    version.add_argument("target")
+    version.add_argument("revision", type=int)
+    compare = sub.add_parser("record-compare", help="Compare two signed record versions")
+    compare.add_argument("target")
+    compare.add_argument("left", type=int)
+    compare.add_argument("right", type=int)
+    restore = sub.add_parser("record-restore", help="Restore saved content as a new version")
+    restore.add_argument("target")
+    restore.add_argument("revision", type=int)
+    restore.add_argument("--expected-revision", type=int, required=True)
+    restore.add_argument("--confirm", required=True, metavar="TARGET")
+    restore.add_argument("--reason", required=True)
+    prepare_recovery = sub.add_parser("prepare-recovery", help="Prepare an atomic recovery plan from JSON")
+    prepare_recovery.add_argument("request", help="Request JSON file, or - for stdin")
+    plan = sub.add_parser("recovery-plan", help="Inspect a plan and validate it against current records")
+    plan.add_argument("plan_id")
+    plans = sub.add_parser("recovery-plans", help="List recent recovery plans")
+    plans.add_argument("--limit", type=int, default=20)
+    apply_recovery = sub.add_parser("apply-recovery", help="Apply a prepared plan as one transaction")
+    apply_recovery.add_argument("plan_id")
+    apply_recovery.add_argument("--confirm", required=True, metavar="PLAN_ID")
+    cancel_recovery = sub.add_parser("cancel-recovery", help="Cancel a prepared recovery plan")
+    cancel_recovery.add_argument("plan_id")
+    cancel_recovery.add_argument("--reason", required=True)
+    suspend = sub.add_parser("suspend-identity", help="Suspend an identity and its descendants")
+    suspend.add_argument("identity_id")
+    suspend.add_argument("--minutes", type=int, help="Omit to suspend until released")
+    suspend.add_argument("--reason", required=True)
+    step_up = sub.add_parser("step-up-rule", help="Require approval for matching tool calls or delegations")
+    step_up.add_argument("target")
+    step_up.add_argument("--verb", choices=("read", "write", "delete", "execute"))
+    step_up.add_argument("--subtree", action="store_true")
+    step_up.add_argument("--role")
+    step_up.add_argument("--operation", choices=("execute", "delegate"), default="execute")
+    step_up.add_argument("--minutes", type=int, help="Omit to retain the rule until released")
+    step_up.add_argument("--reason", required=True)
+    release_control = sub.add_parser("release-permission-control", help="Release an active permission control")
+    release_control.add_argument("control_type", choices=("identity_suspension", "step_up_rule"))
+    release_control.add_argument("control_id")
+    release_control.add_argument("--reason", required=True)
+    sub.add_parser("permission-controls", help="List active identity suspensions and step-up rules")
     scene = sub.add_parser("scenario")
     scene.add_argument("case", choices=CASES)
     scene.add_argument("--note")
@@ -164,11 +243,12 @@ def main(argv=None):
                 else:
                     result = firewall.model.evaluate({"action": "read", "resource": "record:workspace/sundial",
                                                       "intent": "Read the engraving catalogue", "role": "worker"})
-            elif command in {"mint", "delegate", "execute", "scenario-resume"}:
+            elif command in {"mint", "delegate", "execute", "scenario-resume", "cancel-approval"}:
                 payload = json.load(sys.stdin) if args.request == "-" else json.loads(Path(args.request).read_text(encoding="utf-8-sig"))
                 if not isinstance(payload, dict):
                     raise ValueError("Supply a JSON object.")
-                result = resume_scenario(firewall, **payload) if command == "scenario-resume" else getattr(firewall, command)(**payload)
+                result = (resume_scenario(firewall, **payload) if command == "scenario-resume"
+                          else getattr(firewall, command.replace("-", "_"))(**payload))
             elif command == "revoke":
                 result = firewall.revoke(args.id)
             elif command == "rotate":
@@ -189,6 +269,71 @@ def main(argv=None):
             elif command == "workflow-state":
                 operator = args.operator if args.operator is not None else firewall.state.local_operator()
                 result = firewall.set_workflow_state(args.workflow, args.run, args.desired_state, operator, args.reason)
+            elif command == "workspace-lockdown":
+                result = firewall.set_workspace_lockdown(args.action == "lock", firewall.state.local_operator(), args.reason)
+            elif command == "workflow-budget":
+                result = firewall.set_workflow_budget(args.workflow, args.run, args.limit, firewall.state.local_operator(), args.reason)
+            elif command == "withdraw-approval":
+                result = firewall.withdraw_approval(args.approval_id, firewall.state.local_operator(), args.reason)
+            elif command == "dismiss-approval":
+                result = firewall.dismiss_approval(args.approval_id, firewall.state.local_operator(), args.reason)
+            elif command == "resource-hold":
+                result = firewall.create_resource_hold(args.target, args.verb, args.subtree, args.minutes,
+                                                       firewall.state.local_operator(), args.reason)
+            elif command == "release-resource-hold":
+                result = firewall.release_resource_hold(args.hold_id, firewall.state.local_operator(), args.reason)
+            elif command == "resource-holds":
+                from .holds import resource_holds
+
+                with firewall.state.transaction() as db:
+                    result = resource_holds(db, now_ms())
+            elif command in {"records", "record-history", "record-version", "record-compare"}:
+                with firewall.state.transaction() as db:
+                    if command == "records":
+                        after = record_name(args.after) if args.after else ""
+                        result = record_listing(db, after, positive_int(args.limit, "page size", 200), args.search)
+                    else:
+                        target = record_name(args.target)
+                        if command == "record-history":
+                            before = positive_int(args.before, "record cursor", 2**63 - 1)
+                            result = record_history(db, target, before, positive_int(args.limit, "page size", 200))
+                        elif command == "record-version":
+                            result = record_version(db, target, positive_int(args.revision, "record version", 2**63 - 1))
+                        else:
+                            left, right = (positive_int(value, "record version", 2**63 - 1) for value in (args.left, args.right))
+                            result = compare_record_versions(db, target, left, right)
+            elif command == "record-restore":
+                result = firewall.restore_record(args.target, args.revision, args.expected_revision, args.confirm,
+                                                 firewall.state.local_operator(), args.reason)
+            elif command == "prepare-recovery":
+                payload = json.load(sys.stdin) if args.request == "-" else json.loads(Path(args.request).read_text(encoding="utf-8-sig"))
+                if not isinstance(payload, dict) or "operator" in payload:
+                    raise ValueError("Provide a JSON object with the recovery selection and a reason.")
+                result = firewall.prepare_recovery(operator=firewall.state.local_operator(), **payload)
+            elif command in {"recovery-plan", "recovery-plans"}:
+                with firewall.state.transaction() as db:
+                    if command == "recovery-plan":
+                        result = inspect_plan(db, args.plan_id, now_ms())
+                    else:
+                        result = recent_plans(db, positive_int(args.limit, "page size", 200), now_ms())
+            elif command == "apply-recovery":
+                result = firewall.apply_recovery(args.plan_id, args.confirm, firewall.state.local_operator())
+            elif command == "cancel-recovery":
+                result = firewall.cancel_recovery(args.plan_id, firewall.state.local_operator(), args.reason)
+            elif command == "suspend-identity":
+                result = firewall.suspend_identity(args.identity_id, firewall.state.local_operator(), args.reason, args.minutes)
+            elif command == "step-up-rule":
+                result = firewall.create_step_up_rule(args.target, firewall.state.local_operator(), args.reason,
+                                                      verb=args.verb, subtree=args.subtree, role=args.role,
+                                                      duration_minutes=args.minutes, operation=args.operation)
+            elif command == "release-permission-control":
+                result = firewall.release_permission_control(args.control_type, args.control_id,
+                                                             firewall.state.local_operator(), args.reason)
+            elif command == "permission-controls":
+                with firewall.state.transaction() as db:
+                    timestamp = now_ms()
+                    result = {"identity_suspensions": controls(db, "identity_suspension", timestamp)["active"],
+                              "step_up_rules": controls(db, "step_up_rule", timestamp)["active"]}
             else:
                 from .web import serve
 
