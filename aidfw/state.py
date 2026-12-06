@@ -62,6 +62,9 @@ CREATE TABLE IF NOT EXISTS effective (
   PRIMARY KEY (workflow, run, scope)
 );
 CREATE TABLE IF NOT EXISTS audit (seq INTEGER PRIMARY KEY, entry TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS audit_approval_window ON audit(json_extract(entry,'$.data.usable_until'))
+  WHERE json_valid(entry) AND json_extract(entry,'$.event')='approval_decision'
+    AND json_extract(entry,'$.data.status')='approved';
 CREATE TABLE IF NOT EXISTS record_versions (
   revision INTEGER PRIMARY KEY REFERENCES audit(seq), resource TEXT NOT NULL, content TEXT
 );
@@ -255,7 +258,7 @@ class State:
         )]
         operation = snapshot.get("approval_kind", "execute")
         created = any(
-            operation in ("execute", "delegate") and event["event"] == operation
+            operation in ("execute", "delegate", "batch") and event["event"] == operation
             and event["data"].get("status") == "approval_required"
             and event["data"].get("expires") == row["expires"]
             and event["data"].get("approval_created", row["created"]) == row["created"]
@@ -268,6 +271,7 @@ class State:
                      or event["data"].get("status") in transitions.get(event["event"], ())]
         status = "pending"
         operator = decided = None
+        start, end = None, row["expires"]
         for event in decisions:
             data = event["data"]
             if event["event"] == "approval_expired":
@@ -276,6 +280,9 @@ class State:
                     decided = event["at"]
             else:
                 status, operator, decided = data["status"], data["operator"], data["decided"]
+                if event["event"] == "approval_decision" and status == "approved":
+                    start = data.get("usable_from", decided)
+                    end = data.get("usable_until", row["expires"])
         success = "issued" if operation == "delegate" else "allowed"
         consumed = any(event["event"] == operation and event["data"].get("status") == success for event in events)
         if consumed:
@@ -286,7 +293,7 @@ class State:
         if (created and row["token"] == snapshot.get("identity_id")
                 and row["binding"] == digest({name: value for name, value in snapshot.items() if name != "assessment"})
                 and row["status"] == status and row["operator"] == operator and time_matches):
-            return
+            return {"usable_from": start, "usable_until": end}
         raise Refusal("APPROVAL_INTEGRITY", "The approval record lacks matching signed audit evidence.",
                       "Restore the approval from trusted audit evidence.")
 

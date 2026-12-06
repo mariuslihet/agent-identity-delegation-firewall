@@ -4,6 +4,7 @@ from collections import Counter
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
+from .batches import require_current_batch
 from .holds import resource_holds
 from .permission_controls import approval_control_changes, controls
 from .policy import Refusal, canonical, identifier, scope_diff, scopes
@@ -140,7 +141,9 @@ def workflow_budget_limit(db, workflow, run):
 
 def workflow_tool_calls(db, workflow, run):
     return db.execute(
-        "SELECT COUNT(*) FROM audit WHERE json_extract(entry,'$.event')='execute' "
+        "SELECT COALESCE(SUM(CASE WHEN json_extract(entry,'$.event')='batch' "
+        "THEN json_array_length(entry,'$.data.changes') ELSE 1 END),0) "
+        "FROM audit WHERE json_extract(entry,'$.event') IN ('execute','batch') "
         "AND json_extract(entry,'$.data.status')='allowed' "
         "AND COALESCE(json_extract(entry,'$.data.binding.workflow'),json_extract(entry,'$.data.request.binding.workflow'))=? "
         "AND COALESCE(json_extract(entry,'$.data.binding.run'),json_extract(entry,'$.data.request.binding.run'))=?",
@@ -159,6 +162,7 @@ def workflow_report(db, workflow, run):
     )]
     by_id = {identity["id"]: identity for identity in identities}
     suspended = {control["identity_id"] for control in controls(db, "identity_suspension", now_ms())["active"]}
+    at = now_ms()
     for identity in identities:
         identity["suspended"] = identity["id"] in suspended
         revoked = db.execute(
@@ -179,13 +183,19 @@ def workflow_report(db, workflow, run):
             identity["revocation_inherited"] = bool(parent["revoked"] or parent.get("revocation_inherited"))
             identity["suspension_inherited"] = bool(parent["suspended"] or parent.get("suspension_inherited"))
             identity["attenuation"] = scope_diff(scopes(parent["scopes"]), scopes(identity["scopes"]))
+        identity["lifecycle"] = (
+            "retired" if identity["revoked"] is not None or identity.get("revocation_inherited")
+            else "expired" if identity["exp"] <= at
+            else "suspended" if identity["suspended"] or identity.get("suspension_inherited")
+            else "active"
+        )
     scope_rows = db.execute("SELECT scope FROM effective WHERE workflow=? AND run=? ORDER BY scope", values)
     operations = [json.loads(row["entry"]) for row in db.execute(
         "SELECT entry FROM audit WHERE COALESCE(json_extract(entry,'$.data.request.binding.workflow'), "
         "json_extract(entry,'$.data.binding.workflow'),json_extract(entry,'$.data.identity.workflow'),json_extract(entry,'$.data.workflow'))=? "
         "AND COALESCE(json_extract(entry,'$.data.request.binding.run'),"
         "json_extract(entry,'$.data.binding.run'),json_extract(entry,'$.data.identity.run'),json_extract(entry,'$.data.run'))=? "
-        "AND json_extract(entry,'$.event') IN ('delegate','execute','workflow_control','revoke','identity_suspension') "
+        "AND json_extract(entry,'$.event') IN ('delegate','execute','batch','workflow_control','revoke','identity_suspension','identity_restriction') "
         "ORDER BY seq DESC LIMIT 201", values,
     )]
     operations_truncated = len(operations) > 200
@@ -204,6 +214,11 @@ def workflow_report(db, workflow, run):
         data = event["data"]
         if "tool_call" in data:
             tool_calls.append(data["tool_call"])
+        elif event["event"] == "batch" and data.get("status") == "allowed":
+            tool_calls.extend({"attempt_id": data["attempt"], "parent_id": data["identity_id"],
+                               "session_id": data["lineage"][-1].get("session_id"), "workflow": workflow, "run": run,
+                               "scope": change["scope"], "record_revision": change["revision"]}
+                              for change in data["changes"])
         elif event["event"] == "execute" and data.get("status") == "allowed":
             tool_calls.append({"attempt_id": data["attempt"], "parent_id": data["identity_id"], "session_id": None,
                                "workflow": workflow, "run": run, "scope": data["requested_scope"]})
@@ -291,6 +306,10 @@ def signed_approval_history(db, approval_id):
                         "operator": data.get("operator"), "policy": data.get("policy"), "code": data.get("code")})
         if status in {"withdrawn", "dismissed", "cancelled"} and "reason" in data:
             history[-1]["reason"] = data["reason"]
+        if status == "approved" and "usable_from" in data:
+            history[-1].update(usable_from=data["usable_from"], usable_until=data["usable_until"])
+        if event["event"] == "approval_dismissed" and status == "dismissed" and "group_id" in data:
+            history[-1]["group_id"] = data["group_id"]
         if status == "cancelled" and event["event"] == "approval_cancelled":
             history[-1]["identity_id"] = data["identity_id"]
             history[-1]["agent"] = data["agent"]
@@ -302,8 +321,8 @@ def approval_page(firewall, db, status, before, limit, *, tier=None, workflow=No
     if status is not None and status not in states:
         raise ValueError("Invalid approval status")
     if tier not in (None, "low", "medium", "high", "critical") or readiness not in (
-        None, "ready", "paused", "locked", "held", "suspended", "stale", "unverified"
-    ) or kind not in (None, "execute", "delegate"):
+        None, "ready", "scheduled", "paused", "locked", "held", "suspended", "restricted", "budget", "stale", "unverified"
+    ) or kind not in (None, "execute", "delegate", "batch"):
         raise ValueError("Invalid approval filter")
     if workflow is not None:
         identifier(workflow, "workflow")
@@ -326,19 +345,20 @@ def approval_page(firewall, db, status, before, limit, *, tier=None, workflow=No
         approval = dict(row)
         approval.pop("cursor")
         try:
-            firewall.state.verify_approval(db, approval)
+            approval_window = firewall.state.verify_approval(db, approval)
             approval["integrity"] = "verified"
+            approval.update(approval_window)
             snapshot = json.loads(row["snapshot"])
             approval["snapshot"] = snapshot
             if row["status"] in {"pending", "approved"}:
                 context = snapshot["binding"]
                 control = workflow_control(db, context["workflow"], context["run"])
-                delegation = snapshot.get("approval_kind") == "delegate"
+                operation = snapshot.get("approval_kind", "execute")
                 holds = {"active": [], "revision": 0}
-                if not delegation:
+                if operation == "execute":
                     scope = snapshot["requested_scope"]
                     holds = resource_holds(db, now, target=scope["resource"], action=scope["action"])
-                suspended, permissions_changed = approval_control_changes(db, snapshot, now)
+                suspended, restricted, permissions_changed = approval_control_changes(db, snapshot, now)
                 if lockdown["enabled"]:
                     approval["review_state"] = "locked"
                 elif control["state"] == "paused":
@@ -347,20 +367,34 @@ def approval_page(firewall, db, status, before, limit, *, tier=None, workflow=No
                     approval["review_state"] = "held"
                 elif suspended:
                     approval["review_state"] = "suspended"
+                elif restricted:
+                    approval["review_state"] = "restricted"
                 elif (control["revision"] != snapshot.get("workflow_revision", 0)
                       or lockdown["revision"] != snapshot.get("workspace_revision", 0)
                       or holds["revision"] != snapshot.get("resource_hold_revision", 0)
                       or permissions_changed
-                      or (delegation and snapshot["policy"] != firewall.policy_id)
-                      or (not delegation and record_approval_stale(db, snapshot))):
+                      or snapshot["policy"] != firewall.policy_id
+                      or (operation == "execute" and record_approval_stale(db, snapshot))):
                     approval["review_state"] = "stale"
                 else:
                     approval["review_state"] = "ready"
-                    if delegation:
+                    try:
+                        firewall.validate_lineage(db, snapshot["lineage"][-1], now)
+                    except Refusal:
+                        approval["review_state"] = "stale"
+                    if operation == "batch" and approval["review_state"] == "ready":
                         try:
-                            firewall.validate_lineage(db, snapshot["lineage"][-1], now)
-                        except Refusal:
-                            approval["review_state"] = "stale"
+                            require_current_batch(db, snapshot, now)
+                            firewall.require_tool_budget(db, context, len(snapshot["batch_items"]))
+                        except Refusal as error:
+                            states_by_code = {"RESOURCE_HELD": "held", "PERMISSION_RESTRICTED": "restricted",
+                                              "STEP_UP_REQUIRED": "stale", "WORKFLOW_BUDGET_EXHAUSTED": "budget"}
+                            if error.payload["code"] not in states_by_code:
+                                raise
+                            approval["review_state"] = states_by_code[error.payload["code"]]
+                    if (approval["review_state"] == "ready" and row["status"] == "approved"
+                            and approval_window["usable_from"] > now):
+                        approval["review_state"] = "scheduled"
         except (Refusal, ValueError):
             approval["integrity"] = "unverified"
             approval["snapshot"] = None

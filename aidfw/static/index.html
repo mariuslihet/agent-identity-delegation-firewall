@@ -18,6 +18,8 @@
       <span class="nav-group">Workspace</span>
       <a href="#overview" data-view="overview">Overview</a>
       <a href="#workflows" data-view="workflows">Workflows</a>
+      <a href="#launch" data-view="launch">Start workflow</a>
+      <a href="#permissions" data-view="permissions">Permissions</a>
       <a href="#records" data-view="records">Records</a>
       <a href="#approvals" data-view="approvals">Approvals</a>
       <a href="#scenarios" data-view="scenarios">Scenario lab</a>
@@ -154,6 +156,110 @@
         </article>
       </section>
 
+      <section id="launch" data-screen="launch" hidden>
+        <div class="page-heading"><div><h1>Start workflow</h1><p>Issue a root identity with the role, capabilities, and lifetime you choose.</p></div></div>
+        <div class="detail-grid">
+          <article class="card">
+            <div class="card-heading"><h2>Workflow settings</h2></div>
+            <div class="card-body">
+              <label for="launch-template">Saved template</label>
+              <select id="launch-template"><option value="">Custom workflow</option></select>
+              <button type="button" class="button secondary" id="archive-launch-template" hidden>Archive selected template</button>
+              <form id="launch-form">
+                <label for="launch-workflow">Workflow name</label>
+                <input id="launch-workflow" maxlength="64" required>
+                <label for="launch-agent">Agent name</label>
+                <input id="launch-agent" maxlength="64" required>
+                <label for="launch-role">Role</label>
+                <select id="launch-role" required></select>
+                <label for="launch-ttl">Credential lifetime (milliseconds)</label>
+                <input id="launch-ttl" type="number" step="1" min="1" value="60000" required>
+                <details>
+                  <summary>Runtime identity policy</summary>
+                  <label for="launch-identity-policy">Identity policy JSON for this run</label>
+                  <textarea id="launch-identity-policy" rows="4" maxlength="4000" spellcheck="false"></textarea>
+                </details>
+                <fieldset>
+                  <legend>Capabilities</legend>
+                  <div id="launch-grant"></div>
+                  <button type="button" class="button secondary" id="add-launch-scope">Add capability</button>
+                </fieldset>
+                <label for="launch-template-name">Template name</label>
+                <input id="launch-template-name" maxlength="64" placeholder="Required when saving a template">
+                <div class="toolbar">
+                  <button type="submit" class="button primary" id="start-workflow">Start workflow</button>
+                  <button type="submit" class="button secondary" id="save-launch-template">Save template</button>
+                </div>
+                <p id="launch-source" class="empty"></p>
+              </form>
+            </div>
+          </article>
+          <article id="launch-result" class="card" hidden>
+            <div class="card-heading"><h2>Workflow started</h2></div>
+            <div class="card-body">
+              <p id="launch-summary"></p>
+              <div id="launch-handoff" hidden>
+                <label for="agent-credential">Agent credential (one-time display)</label>
+                <textarea id="agent-credential" rows="3" readonly autocomplete="off"></textarea>
+                <button type="button" class="button secondary" id="copy-agent-credential">Copy agent credential</button>
+                <details><summary>Agent binding</summary><pre id="launch-binding"></pre></details>
+              </div>
+              <a id="open-launched-workflow" href="#workflows">Open workflow</a>
+            </div>
+          </article>
+        </div>
+      </section>
+
+      <section id="permissions" data-screen="permissions" hidden>
+        <div class="page-heading"><div><h1>Permissions</h1><p>Manage signed controls enforced by the local gateway.</p></div></div>
+        <div class="detail-grid">
+          <article class="card">
+            <div class="card-heading"><h2>Create a control</h2></div>
+            <div class="card-body">
+              <form id="permission-form">
+                <label for="permission-mode">Control type</label>
+                <select id="permission-mode">
+                  <option value="suspend">Suspend identity branch</option>
+                  <option value="restrict">Restrict a branch permission</option>
+                  <option value="freeze">Freeze branch delegation</option>
+                  <option value="step-up">Require approval for a scope</option>
+                </select>
+                <div id="permission-identity-field">
+                  <label for="permission-identity">Issued identity ID</label>
+                  <input id="permission-identity" maxlength="64" required list="permission-identities" aria-describedby="permission-identity-help">
+                  <datalist id="permission-identities"></datalist>
+                  <p id="permission-identity-help" class="empty">Choose a recent identity or open it from Workflows.</p>
+                </div>
+                <div id="permission-scope-fields" hidden>
+                  <label for="permission-target">Resource</label>
+                  <input id="permission-target" maxlength="400" placeholder="record:workspace/catalogue">
+                  <label for="permission-verb">Capability action</label>
+                  <select id="permission-verb"><option value="">All actions</option><option value="read">Read</option><option value="write">Write</option><option value="delete">Delete</option><option value="execute">Execute</option></select>
+                  <label class="checkbox"><input id="permission-subtree" type="checkbox"> Include child paths</label>
+                  <label for="permission-operation">Applies to</label>
+                  <select id="permission-operation"><option value="both">Tool calls and delegation</option><option value="execute">Tool calls</option><option value="delegate">Delegation</option></select>
+                </div>
+                <div id="permission-role-field" hidden>
+                  <label for="permission-role">Role (optional)</label>
+                  <input id="permission-role" maxlength="64" list="permission-roles" aria-describedby="permission-role-help">
+                  <datalist id="permission-roles"></datalist>
+                  <p id="permission-role-help" class="empty">For delegation, enter the child role.</p>
+                </div>
+                <label for="permission-minutes">Duration in minutes (blank until released)</label>
+                <input id="permission-minutes" type="number" step="1" min="1" max="10080">
+                <label for="permission-reason">Reason</label>
+                <input id="permission-reason" maxlength="500" required>
+                <button type="submit" class="button secondary">Create control</button>
+              </form>
+            </div>
+          </article>
+          <article class="card">
+            <div class="card-heading"><h2>Active controls</h2></div>
+            <div class="card-body" id="active-permission-controls" aria-live="polite"></div>
+          </article>
+        </div>
+      </section>
+
       <section id="records" data-screen="records" hidden>
         <div class="page-heading"><div><h1>Records</h1><p>Inspect saved versions, compare changes, and recover local record content.</p></div></div>
         <article class="card">
@@ -251,12 +357,17 @@
           <div class="filters"><label>Approval status<select id="approval-status"><option value="">All statuses</option><option value="pending">Pending</option><option value="approved">Approved</option><option value="denied">Denied</option><option value="expired">Expired</option><option value="consumed">Consumed</option><option value="withdrawn">Withdrawn</option><option value="dismissed">Dismissed</option><option value="cancelled">Cancelled</option></select></label><label>Operator ID <input id="operator" readonly aria-describedby="operator-help"></label><button type="button" class="button secondary" id="copy-operator" disabled>Copy ID</button></div>
           <div class="filters"><p id="operator-help" class="empty">Your local operator ID is assigned and used automatically.</p><button id="forget-access" type="button" class="button secondary">Sign out of this browser</button></div>
           <form id="approval-filter" class="filters">
-            <label>Request type<select id="approval-kind"><option value="">All requests</option><option value="execute">Tool calls</option><option value="delegate">Delegations</option></select></label>
+            <label>Request type<select id="approval-kind"><option value="">All requests</option><option value="execute">Tool calls</option><option value="delegate">Delegations</option><option value="batch">Record batches</option></select></label>
             <label>Workflow<input id="approval-workflow" type="search" maxlength="64" placeholder="Exact workflow name"></label>
             <label>Risk tier<select id="approval-tier"><option value="">All tiers</option><option value="critical">Critical</option><option value="high">High</option><option value="medium">Medium</option><option value="low">Low</option></select></label>
-            <label>Approval readiness<select id="approval-readiness"><option value="">All conditions</option><option value="ready">Ready</option><option value="paused">Workflow paused</option><option value="locked">Workspace locked</option><option value="held">Resource on hold</option><option value="suspended">Identity branch suspended</option><option value="stale">Fresh approval needed</option><option value="unverified">Integrity review</option></select></label>
+            <label>Approval readiness<select id="approval-readiness"><option value="">All conditions</option><option value="ready">Ready</option><option value="scheduled">Scheduled</option><option value="paused">Workflow paused</option><option value="locked">Workspace locked</option><option value="held">Resource on hold</option><option value="suspended">Identity branch suspended</option><option value="restricted">Branch permission restricted</option><option value="budget">Insufficient workflow budget</option><option value="stale">Fresh approval needed</option><option value="unverified">Integrity review</option></select></label>
             <label>Pending approval expires within<select id="approval-due"><option value="">Any time</option><option value="1">1 minute</option><option value="5">5 minutes</option><option value="15">15 minutes</option><option value="30">30 minutes</option></select></label>
             <button type="submit" class="button secondary">Apply filters</button>
+          </form>
+          <form id="dismiss-selected-form" class="filters" hidden>
+            <p id="selected-approval-count" role="status"></p>
+            <label>Reason for dismissing selected requests<input id="dismiss-selected-reason" maxlength="500" required></label>
+            <button type="submit" class="button secondary">Dismiss selected requests</button>
           </form>
           <div id="queue"></div><button id="older-approvals" type="button" class="button secondary load-more" hidden>Load earlier approvals</button>
         </article>
@@ -316,6 +427,19 @@
             </div>
           </article>
         </div>
+        <article class="card separated">
+          <div class="card-heading"><div><h2>Replay recorded decisions</h2><p>Compare a candidate policy against signed execution evidence.</p></div></div>
+          <div class="card-body">
+            <form id="policy-replay-form">
+              <label for="policy-replay-candidate">Candidate policy JSON</label>
+              <textarea id="policy-replay-candidate" rows="3" maxlength="10000" required>{"model_escalation":"deny"}</textarea>
+              <label for="policy-replay-limit">Maximum recorded decisions</label>
+              <input id="policy-replay-limit" type="number" min="1" max="200" value="50" required>
+              <button type="submit" class="button secondary">Compare recorded decisions</button>
+            </form>
+            <div id="policy-replay-result" aria-live="polite"></div>
+          </div>
+        </article>
       </section>
 
       <section id="audit" data-screen="audit" hidden>
@@ -330,7 +454,7 @@
           <form id="audit-filter" class="filters">
             <label>Search<input id="audit-search" type="search" maxlength="160" placeholder="Workflow, target, attempt, or code"></label>
             <label>Operator ID<input id="audit-operator" type="search" maxlength="64" placeholder="Exact operator ID"></label>
-            <label>Event<select id="audit-event"><option value="">All events</option><option value="execute">Tool execution</option><option value="delegate">Delegation</option><option value="workflow_control">Workflow control</option><option value="workflow_budget">Tool call budget</option><option value="workspace_lockdown">Workspace lockdown</option><option value="resource_hold">Resource hold</option><option value="identity_suspension">Identity suspension</option><option value="step_up_rule">Step-up rule</option><option value="record_version">Record version</option><option value="record_restore">Record restoration</option><option value="recovery_plan">Recovery plan</option><option value="recovery_apply">Recovery application</option><option value="recovery_cancel">Recovery cancellation</option><option value="workflow_note">Workflow note</option><option value="approval_decision">Approval decision</option><option value="approval_withdrawn">Approval withdrawal</option><option value="approval_dismissed">Approval dismissal</option><option value="approval_cancelled">Agent cancellation</option><option value="revoke">Identity revocation</option><option value="model_probe">Model diagnostic</option></select></label>
+            <label>Event<select id="audit-event"><option value="">All events</option><option value="execute">Tool execution</option><option value="batch">Record batch</option><option value="delegate">Delegation</option><option value="workflow_control">Workflow control</option><option value="workflow_budget">Tool call budget</option><option value="workspace_lockdown">Workspace lockdown</option><option value="resource_hold">Resource hold</option><option value="identity_suspension">Identity suspension</option><option value="identity_restriction">Branch restriction</option><option value="step_up_rule">Step-up rule</option><option value="record_version">Record version</option><option value="record_restore">Record restoration</option><option value="recovery_plan">Recovery plan</option><option value="recovery_apply">Recovery application</option><option value="recovery_cancel">Recovery cancellation</option><option value="workflow_note">Workflow note</option><option value="workflow_template">Workflow template</option><option value="approval_decision">Approval decision</option><option value="approval_withdrawn">Approval withdrawal</option><option value="approval_dismissed">Approval dismissal</option><option value="approval_bulk_dismissal">Grouped approval dismissals</option><option value="approval_cancelled">Agent cancellation</option><option value="revoke">Identity revocation</option><option value="model_probe">Model diagnostic</option></select></label>
             <label>Outcome<select id="audit-status"><option value="">All outcomes</option><option value="allowed">Allowed</option><option value="issued">Issued</option><option value="denied">Denied</option><option value="approval_required">Approval required</option><option value="revoked">Revoked</option></select></label>
             <label>From date<input id="audit-since" type="date" min="1970-01-02"></label>
             <label>Through date<input id="audit-until" type="date" min="1970-01-02"></label>

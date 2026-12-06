@@ -3,12 +3,15 @@ import json
 import os
 import sqlite3
 import stat
+import threading
 import time
 from pathlib import Path
 
+from .batches import MAX_BATCH_BYTES, MAX_BATCH_ITEMS, require_current_batch
 from .holds import resource_holds
+from .identity_policy import audiences, check_runtime, enforce_limits, identity_profile, runtime_context
 from .inspection import workflow_budget_limit, workflow_control, workflow_tool_calls, workspace_lockdown
-from .permission_controls import (CONTROL_LIMIT, approval_control_changes, controls, delegation_step_up_for, rule_ids,
+from .permission_controls import (CONTROL_LIMIT, approval_control_changes, controls, delegation_step_up_for, restrictions_for, rule_ids,
                                   step_up_for, suspensions_for)
 from .policy import (
     CAPABILITY_LABELS, LOCAL_ENDPOINT, MAX_BODY, MAX_FILE, TIERS, VERBS, Refusal, Scope, canonical, describe, digest, downgrade,
@@ -16,7 +19,9 @@ from .policy import (
 )
 from .records import current_record, record_approval_stale, record_name, record_version, save_record
 from .recovery import DEFAULT_MINUTES, check_plan_items, prepare_items, read_plan
+from .risk_controls import escalation_reason, redact_sensitive
 from .state import State, new_id, now_ms
+from .templates import active_templates, template_for
 
 
 DEFAULT_POLICY = {
@@ -63,6 +68,16 @@ class Firewall:
         self.max_actions = positive_int(config["max_workflow_actions"], "distinct workflow actions", 4)
         self.max_capabilities = positive_int(config.get("max_workflow_capabilities", 256), "workflow capabilities", 4096)
         self.max_run_identities = positive_int(config.get("max_run_identities", 128), "workflow identities", 1024)
+        self.require_identity_policy = config.get("require_identity_policy", False)
+        if type(self.require_identity_policy) is not bool:
+            raise ValueError("require_identity_policy must be a boolean.")
+        self.model_escalation = config.get("model_escalation")
+        if self.model_escalation not in (None, "approval", "deny"):
+            raise ValueError("model_escalation must be approval or deny.")
+        self.min_model_confidence = config.get("min_model_confidence", 0.6)
+        if (type(self.min_model_confidence) not in (int, float)
+                or not 0 <= self.min_model_confidence <= 1):
+            raise ValueError("min_model_confidence must be between zero and one.")
         self.max_pending_approvals_per_identity = positive_int(config.get("max_pending_approvals_per_identity", 8),
                                                                "pending approvals per identity", 256)
         self.max_pending_approvals_per_run = positive_int(config.get("max_pending_approvals_per_run", 32),
@@ -82,6 +97,8 @@ class Firewall:
         self.model = model
         self.model_setup = model_setup
         self.model_loader = model_loader
+        self.stop_requested = threading.Event()
+        self.lockdown_mutex = threading.Lock()
 
     def discover_model(self):
         if self.model is None and self.model_loader is not None:
@@ -100,7 +117,7 @@ class Firewall:
         try:
             with self.state.transaction() as db:
                 try:
-                    result = callback(db, attempt) if operation in {"execute", "delegate"} else callback(db)
+                    result = callback(db, attempt) if operation in {"execute", "delegate", "batch"} else callback(db)
                 except Refusal as error:
                     result = error.payload
                 # Tool responses can contain local file or record contents. Audit only their digest.
@@ -136,7 +153,8 @@ class Firewall:
         return {"request": {"binding": owner, "nonce_sha256": nonce_hash, "target": target,
                             "action": verb if isinstance(verb, str) and verb in VERBS else None}}
 
-    def issue(self, db, binding, role, grant, ttl, parent=None, untrusted=False, delegation_risk=None, *, issued_at=None):
+    def issue(self, db, binding, role, grant, ttl, parent=None, untrusted=False, delegation_risk=None, *, issued_at=None,
+              profile=None):
         now = now_ms() if issued_at is None else issued_at
         active = db.execute("SELECT id FROM signing_keys WHERE retire_at IS NULL").fetchone()[0]
         lifetime = min(ttl, parent["exp"] - now) if parent else ttl
@@ -150,6 +168,8 @@ class Firewall:
         }
         if delegation_risk is not None:
             claims["delegation_risk"] = delegation_risk
+        if profile is not None:
+            claims["identity_policy"] = profile
         if parent is None:
             if db.execute("SELECT 1 FROM workflow WHERE id=? AND run=?", (binding["workflow"], binding["run"])).fetchone():
                 raise Refusal("RUN_EXISTS", "This workflow run already has an identity root.", "Start a distinct run.")
@@ -159,17 +179,95 @@ class Firewall:
         ))
         return {"status": "issued", "identity": claims, "token": self.state.encode(db, claims)}
 
-    def mint(self, binding, role, grant, ttl_ms):
+    def mint(self, binding, role, grant, ttl_ms, identity_policy=None):
         def action(db):
-            self.require_workspace_active(db)
-            context, requested = self.context(binding), scopes(grant)
-            selected = identifier(role, "role")
-            self.role_check(selected, requested)
-            ttl = positive_int(ttl_ms, "TTL", self.max_ttl)
-            self.accumulate(db, context, requested, persist=False)
-            result = self.issue(db, context, selected, requested, ttl)
-            self.accumulate(db, context, requested)
-            return result
+            return self.issue_root(db, binding, role, grant, ttl_ms, identity_policy)
+        return self.operate("mint", action)
+
+    def issue_root(self, db, binding, role, grant, ttl_ms, identity_policy=None):
+        self.require_workspace_active(db)
+        context, requested = self.context(binding), scopes(grant)
+        selected = identifier(role, "role")
+        self.role_check(selected, requested)
+        ttl = positive_int(ttl_ms, "TTL", self.max_ttl)
+        self.accumulate(db, context, requested, persist=False)
+        if self.require_identity_policy and identity_policy is None:
+            raise Refusal("IDENTITY_POLICY_REQUIRED", "This workspace requires a signed identity policy.",
+                          "Provide owner, purpose, tier, runtime digests, and audiences.")
+        profile = identity_profile(identity_policy) if identity_policy is not None else None
+        result = self.issue(db, context, selected, requested, ttl, profile=profile)
+        self.accumulate(db, context, requested)
+        return result
+
+    def validate_template_revision(self, db, template_id, expected_revision):
+        selected = identifier(template_id, "template")
+        if type(expected_revision) is not int or not 0 <= expected_revision <= 2**63 - 1:
+            raise Refusal("INVALID_TEMPLATE_REVISION", "The template revision is invalid.", "Reload the template list.")
+        prior = template_for(db, selected)
+        if expected_revision != (prior["revision"] if prior else 0):
+            raise Refusal("TEMPLATE_CHANGED", "The saved template changed.", "Reload and review the current template.")
+        return prior
+
+    def save_workflow_template(self, template_id, expected_revision, profile, operator):
+        def action(db):
+            actor = identifier(operator, "operator")
+            prior = self.validate_template_revision(db, template_id, expected_revision)
+            if (prior is None or prior["status"] == "archived") and len(active_templates(db)) >= 32:
+                raise Refusal("TEMPLATE_LIMIT", "This workspace already has 32 active templates.", "Archive an active template.")
+            if not isinstance(profile, dict) or set(profile) != {"workflow", "agent", "role", "grant", "ttl_ms"}:
+                raise Refusal("INVALID_WORKFLOW_PROFILE", "Provide a workflow, agent, role, grant, and lifetime.",
+                              "Review the template fields.")
+            workflow = identifier(profile["workflow"], "workflow")
+            agent = identifier(profile["agent"], "agent")
+            role = identifier(profile["role"], "role")
+            requested = scopes(profile["grant"])
+            self.role_check(role, requested)
+            self.check_accumulated_permissions(requested)
+            ttl = positive_int(profile["ttl_ms"], "TTL", self.max_ttl)
+            return {"status": "saved", "template_id": template_id, "operator": actor,
+                    "profile": {"workflow": workflow, "agent": agent, "role": role, "grant": describe(requested), "ttl_ms": ttl}}
+        return self.operate("workflow_template", action)
+
+    def archive_workflow_template(self, template_id, expected_revision, operator):
+        def action(db):
+            actor = identifier(operator, "operator")
+            prior = self.validate_template_revision(db, template_id, expected_revision)
+            if prior is None or prior["status"] != "saved":
+                raise Refusal("TEMPLATE_INACTIVE", "The template is no longer active.", "Select an active template.")
+            return {"status": "archived", "template_id": template_id, "operator": actor}
+        return self.operate("workflow_template", action)
+
+    def launch_workflow(self, request_id, operator, profile=None, template_id=None, revision=None, identity_policy=None):
+        def action(db):
+            actor, launch_id = identifier(operator, "operator"), identifier(request_id, "launch request")
+            previous = db.execute(
+                "SELECT entry FROM audit WHERE json_extract(entry,'$.event')='mint' AND json_extract(entry,'$.data.status')='issued' "
+                "AND json_extract(entry,'$.data.launch_request_id')=?", (launch_id,),
+            ).fetchone()
+            if previous is not None:
+                identity = json.loads(previous["entry"])["data"]["identity"]
+                raise Refusal("WORKFLOW_ALREADY_STARTED", "This launch already created a workflow run.",
+                              "Open the existing run to review it.", workflow=identity["workflow"], run=identity["run"])
+            if template_id is not None:
+                if profile is not None:
+                    raise Refusal("INVALID_WORKFLOW_PROFILE", "Choose either a saved template or a custom workflow.",
+                                  "Select exactly one launch source.")
+                template = self.validate_template_revision(db, template_id, revision)
+                if template is None or template["status"] != "saved":
+                    raise Refusal("TEMPLATE_INACTIVE", "The template is no longer active.", "Select an active template.")
+                selected = template["profile"]
+            else:
+                if revision is not None:
+                    raise Refusal("INVALID_WORKFLOW_PROFILE", "A template revision requires a template name.",
+                                  "Choose a saved template or a custom workflow.")
+                selected = profile
+            if not isinstance(selected, dict) or set(selected) != {"workflow", "agent", "role", "grant", "ttl_ms"}:
+                raise Refusal("INVALID_WORKFLOW_PROFILE", "Provide a workflow, agent, role, grant, and lifetime.",
+                              "Review the launch fields.")
+            binding = {"workflow": selected["workflow"], "agent": selected["agent"], "run": new_id(), "instance": new_id()}
+            issued = self.issue_root(db, binding, selected["role"], selected["grant"], selected["ttl_ms"], identity_policy)
+            return issued | {"operator": actor, "launch_request_id": launch_id, "template_id": template_id,
+                             "template_revision": revision}
         return self.operate("mint", action)
 
     def validate_lineage(self, db, claims, timestamp):
@@ -237,13 +335,17 @@ class Firewall:
         self.require_identity_active(db, chain, timestamp)
         return chain, untrusted
 
-    def authenticate(self, db, token, binding, nonce, untrusted):
+    def authenticate(self, db, token, binding, nonce, untrusted, operation=None):
         now = now_ms()
         claims = self.state.decode(db, token, now)
         if self.context(binding) != self.context(claims):
             raise Refusal("BINDING_MISMATCH", "Request binding differs from the signed identity.", "Use the issuing instance, workflow and run.")
         if "session_id" in binding and binding["session_id"] != claims.get("session_id"):
             raise Refusal("SESSION_MISMATCH", "The session differs from the signed identity.", "Use the session assigned to this identity.")
+        if self.require_identity_policy and "identity_policy" not in claims:
+            raise Refusal("IDENTITY_POLICY_REQUIRED", "This credential lacks the required signed identity policy.",
+                          "Issue a new identity with the active workspace requirements.")
+        check_runtime(claims, binding, operation)
         identifier(nonce, "nonce")
         if type(untrusted) is not bool:
             raise Refusal("INVALID_PROVENANCE", "Provenance must be a boolean.", "Mark whether untrusted content entered the context.")
@@ -268,6 +370,14 @@ class Firewall:
 
     def accumulate(self, db, binding, requested, persist=True):
         combined = {*self.accumulated(db, binding), *requested}
+        self.check_accumulated_permissions(combined)
+        if persist:
+            db.executemany("INSERT OR IGNORE INTO effective VALUES (?,?,?)", (
+                (binding["workflow"], binding["run"], canonical(item.json())) for item in requested
+            ))
+        return describe(combined)
+
+    def check_accumulated_permissions(self, combined):
         tags = labels(combined)
         matched = [sorted(pair) for pair in self.blocked if pair <= tags]
         if matched:
@@ -278,11 +388,6 @@ class Firewall:
             raise Refusal("ACCUMULATION_LIMIT", "Workflow exceeds the permitted diversity of actions.",
                           "Split the work into independently authorized runs.", capability_labels=sorted(tags),
                           capability_count=len(combined), capability_limit=self.max_capabilities, action_limit=self.max_actions)
-        if persist:
-            db.executemany("INSERT OR IGNORE INTO effective VALUES (?,?,?)", (
-                (binding["workflow"], binding["run"], canonical(item.json())) for item in requested
-            ))
-        return describe(combined)
 
     def cached_assessment(self, db, evidence, model):
         cache_id = digest({"version": 4, "evidence": evidence, "provenance": model.provenance})
@@ -300,7 +405,7 @@ class Firewall:
         if receipt[0] != digest(assessment):
             raise Refusal("ASSESSMENT_INTEGRITY", "Cached model evidence differs from its signed receipt.",
                           "Restore verified model evidence.")
-        return cache_id, {**assessment, "source": "cache"}
+        return cache_id, {**assessment, "rationale": redact_sensitive(assessment["rationale"]), "source": "cache"}
 
     def assess(self, db, evidence):
         model = self.model
@@ -310,6 +415,7 @@ class Firewall:
                 return cached
             started = time.monotonic_ns()
             result = model.evaluate(evidence)
+            result["rationale"] = redact_sensitive(result["rationale"])
             result["elapsed_ms"] = (time.monotonic_ns() - started) // 1_000_000
             if result["status"] == "ok":
                 db.execute("INSERT INTO assessments VALUES (?,?) ON CONFLICT(id) DO UPDATE SET result=excluded.result",
@@ -322,9 +428,23 @@ class Firewall:
                 "risk_score": None, "confidence": 0, "rationale": "Local model evidence unavailable.", "provenance": None}
 
     def delegate(self, token, binding, nonce, child_agent, child_instance, role, grant, ttl_ms, untrusted=False,
-                 intent=None, approval_id=None):
+                 intent=None, approval_id=None, child_runtime=None, child_audiences=None):
         def action(db, attempt):
-            parent, chain, tainted = self.authenticate(db, token, binding, nonce, untrusted)
+            parent, chain, tainted = self.authenticate(db, token, binding, nonce, untrusted, "delegate")
+            profile = parent.get("identity_policy")
+            if profile:
+                profile = dict(profile)
+                if child_runtime is not None:
+                    profile["runtime"] = runtime_context(child_runtime)
+                if child_audiences is not None:
+                    selected_audiences = audiences(child_audiences)
+                    if not set(selected_audiences) <= set(profile["audiences"]):
+                        raise Refusal("AUDIENCE_WIDENING", "A child would gain a gateway audience.",
+                                      "Choose a subset of the parent audiences.")
+                    profile["audiences"] = selected_audiences
+            elif child_runtime is not None or child_audiences is not None:
+                raise Refusal("IDENTITY_POLICY_REQUIRED", "A profiled child requires a profiled parent.",
+                              "Issue a new root with an identity policy.")
             if parent["depth"] >= self.max_depth:
                 raise Refusal("DEPTH_LIMIT", "Delegation would exceed the workflow depth limit.", "Use a shallower delegation chain.")
             requested, before = scopes(grant), scopes(parent["scopes"])
@@ -338,6 +458,7 @@ class Firewall:
             if not effective:
                 raise Refusal("UNTRUSTED_SCOPE_EMPTY", "No requested scope survives the trust downgrade.", "Request ordinary reads.")
             self.role_check(selected, effective)
+            restriction_revision = self.require_unrestricted(db, chain, "delegate", effective, now_ms())
             combined = self.accumulate(db, parent, effective, persist=False)
             issued_count = db.execute("SELECT COUNT(*) FROM identities WHERE workflow=? AND run=?",
                                       (parent["workflow"], parent["run"])).fetchone()[0]
@@ -348,10 +469,10 @@ class Firewall:
             rule_tier = max_tier(*(impact(s.resource, s.action) for s in effective))
             assessment = None
             risk = None
-            if self.model is not None:
+            if self.model is not None or self.model_escalation is not None:
                 assessment = self.assess(db, {
                     "action": "delegate", "impact_rule": rule_tier,
-                    "intent": purpose, "parent_role": parent["role"], "role": selected, "untrusted": tainted,
+                    "intent": redact_sensitive(purpose), "parent_role": parent["role"], "role": selected, "untrusted": tainted,
                     "capability_labels": sorted(labels(effective)),
                     "requested_scopes": [scope.json() | {"resource": scope.resource[:120]} for scope in effective[:4]],
                     "scope_count": len(effective), "scope_sha256": digest(describe(effective)),
@@ -361,19 +482,25 @@ class Firewall:
             at = now_ms()
             self.validate_lineage(db, parent, at)
             step_up = delegation_step_up_for(db, effective, selected, at)
+            tier = self.action_tier(rule_tier, chain, assessment)
+            escalated = self.model_escalation == "approval" and escalation_reason(
+                rule_tier, assessment, self.min_model_confidence,
+            )
             review = {}
-            if step_up["active"] or approval_id is not None:
+            if step_up["active"] or approval_id is not None or escalated:
                 review = {
                     "approval_kind": "delegate", "identity_id": parent["id"], "binding": self.context(parent),
-                    "lineage": chain, "policy": self.policy_id, "tier": self.action_tier(rule_tier, chain, assessment),
+                    "lineage": chain, "policy": self.policy_id, "tier": tier,
                     "rule_tier": rule_tier, "risk_context": risk, "assessment": assessment,
                     "untrusted": tainted, "intent_sha256": digest(purpose), "effective_capabilities": combined,
                     "delegation_request": {
                         "child": next_binding, "role": selected, "requested_ttl_ms": ttl,
                         "requested_scopes": describe(requested), "granted_scopes": describe(effective),
                     },
-                    **self.approval_revisions(db, parent, chain, at, step_up),
+                    **self.approval_revisions(db, parent, chain, at, step_up, restriction_revision),
                 }
+                if profile is not None:
+                    review["delegation_request"]["identity_policy"] = profile
                 pending = self.gate(db, parent, review, approval_id, at)
                 if pending:
                     return pending
@@ -381,7 +508,9 @@ class Firewall:
             if effect_time != at:
                 self.validate_lineage(db, parent, effect_time)
             self.require_live_approval(db, approval_id, effect_time)
-            result = self.issue(db, next_binding, selected, effective, ttl, parent, tainted, risk, issued_at=effect_time)
+            self.require_workspace_active(db)
+            result = self.issue(db, next_binding, selected, effective, ttl, parent, tainted, risk, issued_at=effect_time,
+                                profile=profile)
             if approval_id is not None:
                 self.consume_approval(db, approval_id, effect_time)
                 result.update(review, approval_id=approval_id)
@@ -438,7 +567,7 @@ class Firewall:
 
     def require_workspace_active(self, db):
         control = workspace_lockdown(db)
-        if control["enabled"]:
+        if self.stop_requested.is_set() or control["enabled"]:
             raise Refusal("WORKSPACE_LOCKED", "An operator locked the workspace.",
                           "Resume agent activity from the workspace controls.")
         return control
@@ -467,15 +596,56 @@ class Firewall:
         return {"status": "enabled", "control_id": new_id(), "operator": actor, "reason": rationale,
                 "expires": None if duration_minutes is None else at + duration_minutes * 60000, **selector}
 
+    def identity_control_selector(self, db, identity_id):
+        selected = identifier(identity_id, "identity")
+        row = db.execute("SELECT workflow,run FROM identities WHERE id=? AND revoked IS NULL", (selected,)).fetchone()
+        if row is None:
+            raise Refusal("IDENTITY_UNAVAILABLE", "The identity is absent or revoked.", "Select an issued identity.")
+        return {"identity_id": selected, **dict(row)}
+
     def suspend_identity(self, identity_id, operator, reason, duration_minutes=None):
         def action(db):
-            selected = identifier(identity_id, "identity")
-            row = db.execute("SELECT workflow,run FROM identities WHERE id=? AND revoked IS NULL", (selected,)).fetchone()
-            if row is None:
-                raise Refusal("IDENTITY_UNAVAILABLE", "The identity is absent or revoked.", "Select an issued identity.")
-            selector = {"identity_id": selected, **dict(row)}
+            selector = self.identity_control_selector(db, identity_id)
             return self.enable_permission_control(db, "identity_suspension", selector, duration_minutes, operator, reason)
         return self.operate("identity_suspension", action)
+
+    def restrict_identity(self, identity_id, operator, reason, target=None, verb=None, subtree=False, operation="both",
+                          duration_minutes=None):
+        def action(db):
+            selector = self.identity_control_selector(db, identity_id)
+            if operation not in ("execute", "delegate", "both") or type(subtree) is not bool:
+                raise Refusal("INVALID_RESTRICTION", "Choose a valid restriction operation and subtree setting.",
+                              "Review the restriction options.")
+            if target is None:
+                if operation != "delegate" or verb is not None or subtree:
+                    raise Refusal("INVALID_RESTRICTION", "A target is required except for a delegation freeze.",
+                                  "Choose a resource or freeze all delegation.")
+                name = None
+            else:
+                name = resource(target)
+                allowed = resource_actions(name)
+                if (not allowed or (verb is not None and (not isinstance(verb, str) or verb not in allowed))
+                        or (subtree and not name.startswith(("record:", "file:")))):
+                    raise Refusal("INVALID_RESTRICTION", "The target and action do not match a registered tool scope.",
+                                  "Choose a supported resource, action, and scope.")
+            selector.update(resource=name, action=verb, subtree=subtree, operation=operation)
+            return self.enable_permission_control(db, "identity_restriction", selector, duration_minutes, operator, reason)
+        return self.operate("identity_restriction", action)
+
+    def refuse_restricted(self, control):
+        if control["resource"] is None:
+            raise Refusal("DELEGATION_FROZEN", "An operator froze delegation from this identity branch.",
+                          "Wait for the freeze to expire or ask an operator to release it.",
+                          restricted_id=control["identity_id"], restriction_id=control["control_id"])
+        raise Refusal("PERMISSION_RESTRICTED", "An operator restricted this permission for the identity branch.",
+                      "Use an authorized scope outside the restriction.",
+                      restricted_id=control["identity_id"], restriction_id=control["control_id"])
+
+    def require_unrestricted(self, db, chain, operation, grant, at):
+        result = restrictions_for(db, chain, operation, grant, at)
+        if result["active"]:
+            self.refuse_restricted(result["active"][0])
+        return result["revision"]
 
     def create_step_up_rule(self, target, operator, reason, verb=None, subtree=False, role=None, duration_minutes=None,
                             operation="execute"):
@@ -500,6 +670,7 @@ class Firewall:
 
     def release_permission_control(self, control_type, control_id, operator, reason):
         fields = {"identity_suspension": ("identity_id", "workflow", "run"),
+                  "identity_restriction": ("identity_id", "workflow", "run", "resource", "action", "subtree", "operation"),
                   "step_up_rule": ("resource", "action", "subtree", "role", "operation")}
         if not isinstance(control_type, str) or control_type not in fields:
             raise Refusal("PERMISSION_CONTROL_TYPE", "Unknown permission control type.", "Choose the recorded type.")
@@ -524,7 +695,19 @@ class Firewall:
             previous = workspace_lockdown(db)["enabled"]
             return {"status": "changed" if enabled != previous else "unchanged",
                     "enabled": enabled, "operator": actor, "reason": rationale}
-        return self.operate("workspace_lockdown", action)
+        with self.lockdown_mutex:
+            if enabled is True:
+                # Signal before waiting for a transaction held by an in-flight request.
+                try:
+                    identifier(operator, "operator")
+                    self.intent(reason)
+                except Refusal:
+                    return self.operate("workspace_lockdown", action)
+                self.stop_requested.set()
+            result = self.operate("workspace_lockdown", action)
+            if result["status"] in {"changed", "unchanged"}:
+                self.stop_requested.clear()
+            return result
 
     def create_resource_hold(self, target, verb, subtree, duration_minutes, operator, reason):
         def action(db):
@@ -618,8 +801,17 @@ class Firewall:
         return self.operate("rotate", action)
 
     def expire_approvals(self, db, at):
-        for row in db.execute("SELECT * FROM approvals WHERE status IN ('pending','approved') AND expires<=?", (at,)).fetchall():
-            self.state.verify_approval(db, row)
+        candidates = db.execute(
+            """SELECT * FROM approvals WHERE status IN ('pending','approved') AND (expires<=? OR id IN (
+                 SELECT json_extract(entry,'$.data.approval_id') FROM audit
+                 WHERE json_valid(entry) AND json_extract(entry,'$.event')='approval_decision'
+                 AND json_extract(entry,'$.data.status')='approved'
+                 AND json_extract(entry,'$.data.usable_until')<=?))""", (at, at),
+        ).fetchall()
+        for row in candidates:
+            window = self.state.verify_approval(db, row)
+            if at < window["usable_until"]:
+                continue
             db.execute("UPDATE approvals SET status='expired' WHERE id=?", (row["id"],))
             self.transition_approval(db, row["id"], "expired", at)
             self.state.append(db, "approval_expired", {"approval_id": row["id"], "expired_at": at, "policy": self.policy_id})
@@ -629,18 +821,32 @@ class Firewall:
         db.execute("INSERT INTO approval_history(approval,status,at,operator,policy) VALUES (?,?,?,?,?)",
                    (approval_id, status, at, operator, self.policy_id))
 
-    def decide_approval(self, approval_id, decision, operator):
+    def decide_approval(self, approval_id, decision, operator, delay_ms=0, execution_window_ms=None):
         def action(db):
             name, timestamp = identifier(operator, "operator"), now_ms()
             self.expire_approvals(db, timestamp)
             if decision not in ("approved", "denied"):
                 raise Refusal("INVALID_DECISION", "Unknown approval decision.", "Choose approved or denied.")
+            if (type(delay_ms) is not int or not 0 <= delay_ms <= self.approval_ttl
+                    or (execution_window_ms is not None and
+                        (type(execution_window_ms) is not int or not 0 < execution_window_ms <= self.approval_ttl))
+                    or (decision == "denied" and (delay_ms or execution_window_ms is not None))):
+                raise Refusal("INVALID_APPROVAL_WINDOW", "Use a valid delay and execution window for an approval.",
+                              "Provide milliseconds within the request lifetime.")
+            window = {}
             row = db.execute("SELECT * FROM approvals WHERE id=?", (approval_id,)).fetchone()
             if row is not None:
                 self.state.verify_approval(db, row)
                 if decision == "approved" and row["status"] == "pending":
                     lockdown = self.require_workspace_active(db)
                     snapshot = json.loads(row["snapshot"])
+                    start = timestamp + delay_ms
+                    if start >= row["expires"]:
+                        raise Refusal("INVALID_APPROVAL_WINDOW", "The delay reaches past the approval deadline.",
+                                      "Choose a shorter delay or request fresh approval.")
+                    if delay_ms or execution_window_ms is not None:
+                        end = row["expires"] if execution_window_ms is None else min(row["expires"], start + execution_window_ms)
+                        window = {"usable_from": start, "usable_until": end}
                     binding = snapshot["binding"]
                     control = workflow_control(db, binding["workflow"], binding["run"])
                     if control["state"] == "paused":
@@ -649,25 +855,29 @@ class Firewall:
                             or lockdown["revision"] != snapshot.get("workspace_revision", 0)):
                         raise Refusal("STEP_UP_REQUIRED", "Workflow or workspace state changed since the request was created.",
                                       "Request a fresh approval for the active workflow.")
-                    delegation = snapshot.get("approval_kind") == "delegate"
-                    if not delegation:
+                    kind = snapshot.get("approval_kind", "execute")
+                    if kind == "execute":
                         hold_revision = self.require_resource_available(db, Scope.parse(snapshot["requested_scope"]), timestamp)
                         if hold_revision != snapshot.get("resource_hold_revision", 0):
                             raise Refusal("STEP_UP_REQUIRED", "A resource hold changed since the request was created.",
                                           "Request a fresh approval for this operation.")
-                    suspended, changed = approval_control_changes(db, snapshot, timestamp)
+                    suspended, restricted, changed = approval_control_changes(db, snapshot, timestamp)
                     if suspended:
                         raise Refusal("IDENTITY_SUSPENDED", "An operator suspended this identity branch.",
                                       "Wait for the suspension to expire or ask an operator to release it.")
+                    if restricted:
+                        self.refuse_restricted(restricted[0])
                     if changed:
                         raise Refusal("STEP_UP_REQUIRED", "Permission controls changed since the request was created.",
                                       "Request a fresh approval for this operation.")
-                    if delegation:
-                        if snapshot["policy"] != self.policy_id:
-                            raise Refusal("STEP_UP_REQUIRED", "The active policy changed since the request was created.",
-                                          "Request a fresh approval for this delegation.")
-                        self.validate_lineage(db, snapshot["lineage"][-1], timestamp)
-                    elif record_approval_stale(db, snapshot):
+                    if snapshot["policy"] != self.policy_id:
+                        raise Refusal("STEP_UP_REQUIRED", "The active policy changed since the request was created.",
+                                      "Request a fresh approval.")
+                    self.validate_lineage(db, snapshot["lineage"][-1], timestamp)
+                    if kind == "batch":
+                        require_current_batch(db, snapshot, timestamp)
+                        self.require_tool_budget(db, binding, len(snapshot["batch_items"]))
+                    elif kind == "execute" and record_approval_stale(db, snapshot):
                         raise Refusal("STEP_UP_REQUIRED", "The record changed since the request was created.",
                                       "Request a fresh approval for the current record.")
             updated = db.execute(
@@ -677,7 +887,7 @@ class Firewall:
             if updated is None:
                 raise Refusal("APPROVAL_NOT_PENDING", "This request has no pending decision.", "Inspect the current approval queue.")
             self.transition_approval(db, approval_id, decision, timestamp, name)
-            return {"status": decision, "approval_id": approval_id, "operator": name, "decided": timestamp}
+            return {"status": decision, "approval_id": approval_id, "operator": name, "decided": timestamp, **window}
         return self.operate("approval_decision", action)
 
     def withdraw_approval(self, approval_id, operator, reason):
@@ -706,12 +916,48 @@ class Firewall:
             actor, rationale = identifier(operator, "operator"), self.intent(reason).strip()
             at = now_ms()
             self.expire_approvals(db, at)
-            row = db.execute("SELECT * FROM approvals WHERE id=? AND status='pending'", (selected,)).fetchone()
-            if row is None:
-                raise Refusal("APPROVAL_NOT_PENDING", "This request has no pending decision.", "Inspect the current approval queue.")
-            self.state.verify_approval(db, row)
+            self.require_pending_approval(db, selected)
             return self.close_approval(db, selected, "dismissed", at, actor, rationale)
         return self.operate("approval_dismissed", action)
+
+    def require_pending_approval(self, db, approval_id):
+        row = db.execute("SELECT * FROM approvals WHERE id=? AND status='pending'", (approval_id,)).fetchone()
+        if row is None:
+            raise Refusal("APPROVAL_NOT_PENDING", "This request has no pending decision.",
+                          "Inspect the current approval queue.", blocked_approval_id=approval_id)
+        self.state.verify_approval(db, row)
+
+    def dismiss_approvals(self, approval_ids, operator, reason):
+        def action(db):
+            actor, rationale = identifier(operator, "operator"), self.intent(reason).strip()
+            if not isinstance(approval_ids, list) or not 1 <= len(approval_ids) <= 20:
+                raise Refusal("INVALID_APPROVAL_SELECTION", "Select between 1 and 20 pending requests.",
+                              "Review the approval selection.")
+            selected = [identifier(item, "approval") for item in approval_ids]
+            if len(set(selected)) != len(selected):
+                raise Refusal("INVALID_APPROVAL_SELECTION", "Each selected approval must appear once.",
+                              "Remove repeated approval IDs.")
+            at = now_ms()
+            self.expire_approvals(db, at)
+            for item in selected:
+                self.require_pending_approval(db, item)
+            group = new_id()
+            db.execute("SAVEPOINT dismiss_pending_group")
+            try:
+                for item in selected:
+                    result = self.close_approval(db, item, "dismissed", at, actor, rationale)
+                    self.state.append(db, "approval_dismissed", result | {"group_id": group, "policy": self.policy_id})
+            except (Refusal, sqlite3.IntegrityError) as error:
+                db.execute("ROLLBACK TO dismiss_pending_group")
+                db.execute("RELEASE dismiss_pending_group")
+                if isinstance(error, Refusal):
+                    raise
+                raise Refusal("APPROVAL_GROUP_WRITE_FAILED", "The selected requests could not be dismissed.",
+                              "Inspect the approval queue before retrying.") from error
+            db.execute("RELEASE dismiss_pending_group")
+            return {"status": "dismissed", "group_id": group, "approval_ids": selected,
+                    "operator": actor, "reason": rationale}
+        return self.operate("approval_bulk_dismissal", action)
 
     def restore_record(self, target, revision, expected_revision, confirmation, operator, reason):
         def action(db):
@@ -840,6 +1086,19 @@ class Firewall:
                               "Resolve an existing request before submitting a different one.",
                               queue_scope=scope, pending=count, limit=limit)
 
+    def approval_status(self, token, binding, nonce, approval_id):
+        def action(db):
+            selected = identifier(approval_id, "approval")
+            claims, _, _ = self.authenticate(db, token, binding, nonce, False)
+            self.expire_approvals(db, now_ms())
+            row = db.execute("SELECT * FROM approvals WHERE id=? AND token=?", (selected, claims["id"])).fetchone()
+            if row is None:
+                raise Refusal("APPROVAL_NOT_FOUND", "This identity has no matching approval.",
+                              "Use an approval ID issued to this identity.")
+            window = self.state.verify_approval(db, row)
+            return {"status": "observed", "approval_id": selected, "approval_status": row["status"], **window}
+        return self.operate("approval_status", action, self.request_context(binding, nonce))
+
     def gate(self, db, claims, snapshot, approval_id, at):
         binding = digest({key: value for key, value in snapshot.items() if key != "assessment"})
         self.expire_approvals(db, at)
@@ -874,13 +1133,14 @@ class Firewall:
         self.transition_approval(db, created, "pending", at)
         return {"status": "approval_required", "approval_id": created, "expires": expires, "approval_created": at, **snapshot}
 
-    def approval_revisions(self, db, claims, chain, at, step_up):
+    def approval_revisions(self, db, claims, chain, at, step_up, restriction_revision):
         revisions = {}
         workflow = workflow_control(db, claims["workflow"], claims["run"])["revision"]
         workspace = workspace_lockdown(db)["revision"]
         suspension = suspensions_for(db, chain, at)["revision"]
         for field, value in (("workflow_revision", workflow), ("workspace_revision", workspace),
-                             ("suspension_revision", suspension), ("step_up_revision", step_up["revision"])):
+                             ("suspension_revision", suspension), ("step_up_revision", step_up["revision"]),
+                             ("restriction_revision", restriction_revision)):
             if value:
                 revisions[field] = value
         if step_up["revision"]:
@@ -889,14 +1149,39 @@ class Firewall:
 
     def require_live_approval(self, db, approval_id, at):
         if approval_id is not None:
-            expires = db.execute("SELECT expires FROM approvals WHERE id=?", (approval_id,)).fetchone()[0]
-            if at >= expires:
+            row = db.execute("SELECT * FROM approvals WHERE id=?", (approval_id,)).fetchone()
+            window = self.state.verify_approval(db, row)
+            if at >= window["usable_until"]:
                 self.expire_approvals(db, at)
                 raise Refusal("APPROVAL_EXPIRED", "Approval expired before the operation.", "Request a fresh approval.")
+            if at < window["usable_from"]:
+                raise Refusal("APPROVAL_NOT_YET_ACTIVE", "The approval is scheduled for a later time.",
+                              "Retry during the approved execution window.", **window)
+            return window["usable_until"]
+
+    def cleanup_identity_state(self, operator):
+        def action(db):
+            actor, at = identifier(operator, "operator"), now_ms()
+            self.expire_approvals(db, at)
+            removed = db.execute(
+                "DELETE FROM nonces WHERE token IN (SELECT id FROM identities WHERE revoked IS NOT NULL "
+                "OR json_extract(claims,'$.exp')<=?)", (at,),
+            ).rowcount
+            return {"status": "cleaned", "operator": actor, "removed_nonces": removed}
+        return self.operate("identity_cleanup", action)
 
     def consume_approval(self, db, approval_id, at):
         db.execute("UPDATE approvals SET status='consumed' WHERE id=?", (approval_id,))
         self.transition_approval(db, approval_id, "consumed", at)
+
+    def require_tool_budget(self, db, claims, quantity):
+        run = claims["workflow"], claims["run"]
+        limit = workflow_budget_limit(db, *run)
+        if limit is not None:
+            used = workflow_tool_calls(db, *run)
+            if used + quantity > limit:
+                raise Refusal("WORKFLOW_BUDGET_EXHAUSTED", "The workflow has insufficient successful tool calls remaining.",
+                              "Ask an operator to change the limit.", used=used, limit=limit, requested=quantity)
 
     def risk_evidence(self, assessment):
         return {key: assessment.get(key) for key in ("status", "code", "risk", "risk_score", "alignment", "confidence", "provenance")} | {
@@ -908,27 +1193,24 @@ class Firewall:
             raise Refusal("INVALID_INTENT", "Intent must be a bounded single-line string.", "Supply a short description of the action.")
         return value
 
-    def action_policy(self, db, claims, chain, tainted, target, verb, params, intent):
+    def action_policy(self, db, claims, chain, tainted, target, verb, params, intent, *, check_budget=True):
         name, requested, content = self.prepare(target, verb, params, intent)
         if not any(scope.allows(requested) for scope in scopes(claims["scopes"])):
             raise Refusal("OUT_OF_SCOPE", "The action is outside the identity's signed capabilities.", "Use an explicitly granted action and target.")
         if tainted and not downgrade([requested]):
             raise Refusal("UNTRUSTED_ACTION", "This operation is blocked for untrusted provenance.", "Use an ordinary read or a reviewed new run.")
+        restriction_revision = self.require_unrestricted(db, chain, "execute", [requested], now_ms())
         hold_revision = self.require_resource_available(db, requested, now_ms())
-        run = claims["workflow"], claims["run"]
-        limit = workflow_budget_limit(db, *run)
-        if limit is not None:
-            used = workflow_tool_calls(db, *run)
-            if used >= limit:
-                raise Refusal("WORKFLOW_BUDGET_EXHAUSTED", "This workflow exhausted its successful tool call budget.",
-                              "Ask an operator to change the limit.", used=used, limit=limit)
+        if check_budget:
+            self.require_tool_budget(db, claims, 1)
+            enforce_limits(db, chain, [requested], now_ms())
         effective = self.accumulate(db, claims, [requested], persist=False)
         evidence = {
-            "action": verb, "resource": name, "intent": intent, "role": claims["role"],
+            "action": verb, "resource": name, "intent": redact_sensitive(intent), "role": claims["role"],
             "impact_rule": impact(name, verb), "untrusted": tainted, "delegated": claims["depth"] > 0,
             "delegation_roles": [hop["role"] for hop in chain],
         }
-        return requested, content, effective, evidence, hold_revision
+        return requested, content, effective, evidence, hold_revision, restriction_revision
 
     def action_tier(self, rule, chain, assessment=None):
         tier = rule
@@ -936,14 +1218,23 @@ class Firewall:
             tier = max_tier(tier, assessment["risk"])
             if assessment["risk_score"] is not None:
                 tier = max_tier(tier, TIERS[min(assessment["risk_score"] // 25, 3)])
-            if assessment["alignment"] != "aligned" or assessment["confidence"] < 0.6:
+            if assessment["alignment"] != "aligned" or assessment["confidence"] < self.min_model_confidence:
                 tier = max_tier(tier, "high")
         upstream = [node["delegation_risk"] for node in chain if node.get("delegation_risk")]
-        if any(risk["status"] != "ok" or risk["alignment"] != "aligned" or risk["confidence"] < 0.6 for risk in upstream):
+        risky_lineage = any(risk["status"] != "ok" or risk["alignment"] != "aligned"
+                            or risk["confidence"] < self.min_model_confidence for risk in upstream)
+        if risky_lineage:
             tier = max_tier(tier, "high")
+        if self.model_escalation is not None:
+            reason = escalation_reason(rule, assessment, self.min_model_confidence)
+            if reason or risky_lineage:
+                if self.model_escalation == "deny":
+                    raise Refusal("MODEL_ESCALATION_DENIED", "The model assessment requires a deterministic denial.",
+                                  "Review model availability and the signed scope.", assessment_code=reason or "LINEAGE_ASSESSMENT_UNCERTAIN")
+                tier = max_tier(tier, "high")
         return tier
 
-    def preview(self, workflow, run, identity_id, target, verb, params, intent, untrusted=False):
+    def preview(self, workflow, run, identity_id, target, verb, params, intent, untrusted=False, runtime=None):
         try:
             binding = (identifier(identity_id, "identity"), identifier(workflow, "workflow"), identifier(run, "run"))
             if type(untrusted) is not bool:
@@ -956,8 +1247,12 @@ class Firewall:
                 if row is None:
                     raise Refusal("IDENTITY_UNAVAILABLE", "The identity does not belong to this workflow run.", "Select an issued identity from the run.")
                 claims = json.loads(row["claims"])
+                if self.require_identity_policy and "identity_policy" not in claims:
+                    raise Refusal("IDENTITY_POLICY_REQUIRED", "This credential lacks the required signed identity policy.",
+                                  "Issue a new identity with the active workspace requirements.")
+                check_runtime(claims, {"session_id": claims["session_id"], "runtime": runtime}, "execute")
                 chain, tainted = self.validate_lineage(db, claims, now_ms())
-                requested, _, effective, evidence, _ = self.action_policy(db, claims, chain, tainted or untrusted,
+                requested, _, effective, evidence, _, _ = self.action_policy(db, claims, chain, tainted or untrusted,
                                                                        target, verb, params, intent)
                 if requested.resource.startswith("record:"):
                     current_record(db, requested.resource)
@@ -979,8 +1274,8 @@ class Firewall:
 
     def execute(self, token, binding, nonce, target, verb, params, intent, approval_id=None, untrusted=False):
         def action(db, attempt):
-            claims, chain, tainted = self.authenticate(db, token, binding, nonce, untrusted)
-            requested, content, effective, evidence, hold_revision = self.action_policy(db, claims, chain, tainted,
+            claims, chain, tainted = self.authenticate(db, token, binding, nonce, untrusted, "execute")
+            requested, content, effective, evidence, hold_revision, restriction_revision = self.action_policy(db, claims, chain, tainted,
                                                                           target, verb, params, intent)
             name, rule = requested.resource, evidence["impact_rule"]
             record = current_record(db, name) if name.startswith("record:") and verb in {"write", "delete"} else None
@@ -1002,7 +1297,7 @@ class Firewall:
             at = now_ms()
             self.validate_lineage(db, claims, at)
             step_up = step_up_for(db, name, verb, claims["role"], at)
-            snapshot.update(self.approval_revisions(db, claims, chain, at, step_up))
+            snapshot.update(self.approval_revisions(db, claims, chain, at, step_up, restriction_revision))
             if tier in ("high", "critical") or step_up["active"] or approval_id is not None:
                 pending = self.gate(db, claims, snapshot, approval_id, at)
                 if pending:
@@ -1017,6 +1312,7 @@ class Firewall:
             if effect_time >= claims["exp"] or retired:
                 self.validate_lineage(db, claims, effect_time)
             self.require_live_approval(db, approval_id, effect_time)
+            self.require_workspace_active(db)
             version = {}
             if record is not None:
                 if verb == "delete" and record["deleted"]:
@@ -1038,6 +1334,91 @@ class Firewall:
                     },
                     "effective_capabilities": effective, **snapshot, **version}
         return self.operate("execute", action, self.request_context(binding, nonce, target, verb))
+
+    def batch(self, token, binding, nonce, actions, intent, approval_id=None, untrusted=False):
+        def action(db, attempt):
+            claims, chain, tainted = self.authenticate(db, token, binding, nonce, untrusted, "execute")
+            purpose = self.intent(intent)
+            if not isinstance(actions, list) or not 2 <= len(actions) <= MAX_BATCH_ITEMS:
+                raise Refusal("INVALID_BATCH", "Supply between 2 and 12 record changes.", "Review the batch size.")
+            self.require_tool_budget(db, claims, len(actions))
+            seen, staged, total_bytes = set(), [], 0
+            for item in actions:
+                if (not isinstance(item, dict) or set(item) != {"target", "verb", "params"}
+                        or item["verb"] not in ("write", "delete")):
+                    raise Refusal("INVALID_BATCH_ACTION", "A batch supports record writes and deletions.",
+                                  "Provide a target, verb, and params for each record change.")
+                target = record_name(item["target"])
+                if target in seen:
+                    raise Refusal("BATCH_DUPLICATE_RESOURCE", "A batch can change each record once.",
+                                  "Combine repeated changes into one entry.", resource=target)
+                seen.add(target)
+                scope, content, _, evidence, hold, restriction = self.action_policy(
+                    db, claims, chain, tainted, target, item["verb"], item["params"], purpose, check_budget=False,
+                )
+                current = current_record(db, target)
+                if scope.action == "delete" and current["deleted"]:
+                    raise Refusal("RESOURCE_NOT_FOUND", "A record scheduled for deletion is absent.",
+                                  "Review the batch targets.", resource=target)
+                total_bytes += len(content.encode())
+                if total_bytes > MAX_BATCH_BYTES:
+                    raise Refusal("PAYLOAD_LIMIT", "The batch exceeds 32 KiB of record text.", "Use a smaller batch.")
+                staged.append((scope, current, content, evidence, {
+                    "scope": scope.json(), "parameters_sha256": digest(item["params"]),
+                    "record_revision": current["revision"], "prior_record_sha256": current["content_sha256"],
+                    "hold_revision": hold, "restriction_revision": restriction,
+                }))
+            requested = [scope for scope, *_ in staged]
+            enforce_limits(db, chain, requested, now_ms())
+            effective = self.accumulate(db, claims, requested, persist=False)
+            tiers = []
+            for _, _, _, evidence, entry in staged:
+                assessment = self.assess(db, evidence)
+                entry["risk_context"] = self.risk_evidence(assessment)
+                tiers.append(self.action_tier(evidence["impact_rule"], chain, assessment))
+            at = now_ms()
+            self.validate_lineage(db, claims, at)
+            for scope, _, _, _, entry in staged:
+                review = step_up_for(db, scope.resource, scope.action, claims["role"], at)
+                entry.update(step_up_revision=review["revision"], step_up_rules=rule_ids(review))
+            snapshot = {
+                "approval_kind": "batch", "identity_id": claims["id"], "binding": self.context(claims), "lineage": chain,
+                "policy": self.policy_id, "tier": max_tier(*tiers), "intent_sha256": digest(purpose), "untrusted": tainted,
+                "effective_capabilities": effective, "batch_items": [entry for *_, entry in staged],
+                **self.approval_revisions(db, claims, chain, at, {"revision": 0}, 0),
+            }
+            pending = self.gate(db, claims, snapshot, approval_id, at)
+            if pending:
+                return pending
+            effect_time = now_ms()
+            self.validate_lineage(db, claims, effect_time)
+            window_end = self.require_live_approval(db, approval_id, effect_time)
+            actor = {"workflow": claims["workflow"], "run": claims["run"], "identity_id": claims["id"], "batch_id": attempt}
+            changes = []
+            db.execute("SAVEPOINT apply_agent_batch")
+            try:
+                for scope, current, content, _, _ in staged:
+                    self.require_workspace_active(db)
+                    value = content if scope.action == "write" else None
+                    revision = save_record(self.state, db, current, value, scope.action, actor)
+                    changes.append({"scope": scope.json(), "revision": revision})
+                self.require_workspace_active(db)
+                commit_time = now_ms()
+                if commit_time >= window_end:
+                    raise Refusal("APPROVAL_EXPIRED", "The approval window closed before the batch committed.",
+                                  "Request a fresh approval.")
+                self.consume_approval(db, approval_id, commit_time)
+                self.accumulate(db, claims, requested)
+            except (Refusal, sqlite3.IntegrityError) as error:
+                db.execute("ROLLBACK TO apply_agent_batch")
+                db.execute("RELEASE apply_agent_batch")
+                if isinstance(error, Refusal):
+                    raise
+                raise Refusal("BATCH_WRITE_FAILED", "The batch could not be committed.",
+                              "Inspect the local record database before retrying.") from error
+            db.execute("RELEASE apply_agent_batch")
+            return {"status": "allowed", "approval_id": approval_id, "batch_id": attempt, "changes": changes, **snapshot}
+        return self.operate("batch", action, self.request_context(binding, nonce))
 
     def prepare(self, target, verb, params, intent):
         name = resource(target)

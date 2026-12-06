@@ -55,7 +55,7 @@ def build_parser():
     configure.add_argument("--memory-mib", type=int, default=8192)
     sub.add_parser("model-check")
     sub.add_parser("doctor", help="Check Ollama and local weights without starting inference")
-    for command in ("mint", "delegate", "execute", "scenario-resume"):
+    for command in ("mint", "delegate", "execute", "batch", "scenario-resume", "approval-status"):
         call = sub.add_parser(command)
         call.add_argument("request", help="Path to JSON request, or - for stdin")
     revoke = sub.add_parser("revoke")
@@ -66,6 +66,8 @@ def build_parser():
     decide.add_argument("id")
     decide.add_argument("decision", choices=("approved", "denied"))
     decide.add_argument("--operator", help="Override the local operator ID")
+    decide.add_argument("--delay-ms", type=int, default=0, help="Wait before the approved action may execute")
+    decide.add_argument("--execution-window-ms", type=int, help="Limit how long the approval can be used after activation")
     sub.add_parser("operator-id", help="Show the automatically assigned local operator ID")
     access = sub.add_parser("access-link", help="Print the persistent operator dashboard link")
     access.add_argument("--port", type=int, help="Override the last dashboard port")
@@ -149,6 +151,18 @@ def build_parser():
     suspend.add_argument("identity_id")
     suspend.add_argument("--minutes", type=int, help="Omit to suspend until released")
     suspend.add_argument("--reason", required=True)
+    restrict = sub.add_parser("restrict-identity", help="Block selected permissions for an identity branch")
+    restrict.add_argument("identity_id")
+    restrict.add_argument("target")
+    restrict.add_argument("--verb", choices=("read", "write", "delete", "execute"))
+    restrict.add_argument("--subtree", action="store_true")
+    restrict.add_argument("--operation", choices=("execute", "delegate", "both"), default="both")
+    restrict.add_argument("--minutes", type=int)
+    restrict.add_argument("--reason", required=True)
+    freeze = sub.add_parser("freeze-delegation", help="Block all new child credentials for an identity branch")
+    freeze.add_argument("identity_id")
+    freeze.add_argument("--minutes", type=int)
+    freeze.add_argument("--reason", required=True)
     step_up = sub.add_parser("step-up-rule", help="Require approval for matching tool calls or delegations")
     step_up.add_argument("target")
     step_up.add_argument("--verb", choices=("read", "write", "delete", "execute"))
@@ -158,10 +172,10 @@ def build_parser():
     step_up.add_argument("--minutes", type=int, help="Omit to retain the rule until released")
     step_up.add_argument("--reason", required=True)
     release_control = sub.add_parser("release-permission-control", help="Release an active permission control")
-    release_control.add_argument("control_type", choices=("identity_suspension", "step_up_rule"))
+    release_control.add_argument("control_type", choices=("identity_suspension", "identity_restriction", "step_up_rule"))
     release_control.add_argument("control_id")
     release_control.add_argument("--reason", required=True)
-    sub.add_parser("permission-controls", help="List active identity suspensions and step-up rules")
+    sub.add_parser("permission-controls", help="List active suspensions, restrictions, and step-up rules")
     scene = sub.add_parser("scenario")
     scene.add_argument("case", choices=CASES)
     scene.add_argument("--note")
@@ -233,7 +247,7 @@ def main(argv=None):
             with state.transaction(check_audit=False) as db:
                 result = verify_workflow_evidence(state, db, evidence)
         else:
-            discover = command in {"serve", "model-check", "delegate", "execute", "scenario", "scenario-resume"}
+            discover = command in {"serve", "model-check", "delegate", "execute", "batch", "scenario", "scenario-resume"}
             firewall = app(directory, discover=discover, disabled=getattr(args, "no_model", False))
             if command == "init":
                 result = {"status": "initialized", "state": str(directory), "policy": firewall.policy_id}
@@ -243,7 +257,7 @@ def main(argv=None):
                 else:
                     result = firewall.model.evaluate({"action": "read", "resource": "record:workspace/sundial",
                                                       "intent": "Read the engraving catalogue", "role": "worker"})
-            elif command in {"mint", "delegate", "execute", "scenario-resume", "cancel-approval"}:
+            elif command in {"mint", "delegate", "execute", "batch", "scenario-resume", "cancel-approval", "approval-status"}:
                 payload = json.load(sys.stdin) if args.request == "-" else json.loads(Path(args.request).read_text(encoding="utf-8-sig"))
                 if not isinstance(payload, dict):
                     raise ValueError("Supply a JSON object.")
@@ -255,7 +269,7 @@ def main(argv=None):
                 result = firewall.rotate(args.grace_ms)
             elif command == "approve":
                 operator = args.operator if args.operator is not None else firewall.state.local_operator()
-                result = firewall.decide_approval(args.id, args.decision, operator)
+                result = firewall.decide_approval(args.id, args.decision, operator, args.delay_ms, args.execution_window_ms)
             elif command == "operator-id":
                 result = {"operator_id": firewall.state.local_operator()}
             elif command == "scenario":
@@ -322,6 +336,11 @@ def main(argv=None):
                 result = firewall.cancel_recovery(args.plan_id, firewall.state.local_operator(), args.reason)
             elif command == "suspend-identity":
                 result = firewall.suspend_identity(args.identity_id, firewall.state.local_operator(), args.reason, args.minutes)
+            elif command in {"restrict-identity", "freeze-delegation"}:
+                options = ({"target": args.target, "verb": args.verb, "subtree": args.subtree, "operation": args.operation}
+                           if command == "restrict-identity" else {"operation": "delegate"})
+                result = firewall.restrict_identity(args.identity_id, firewall.state.local_operator(), args.reason,
+                                                    duration_minutes=args.minutes, **options)
             elif command == "step-up-rule":
                 result = firewall.create_step_up_rule(args.target, firewall.state.local_operator(), args.reason,
                                                       verb=args.verb, subtree=args.subtree, role=args.role,
@@ -333,6 +352,7 @@ def main(argv=None):
                 with firewall.state.transaction() as db:
                     timestamp = now_ms()
                     result = {"identity_suspensions": controls(db, "identity_suspension", timestamp)["active"],
+                              "identity_restrictions": controls(db, "identity_restriction", timestamp)["active"],
                               "step_up_rules": controls(db, "step_up_rule", timestamp)["active"]}
             else:
                 from .web import serve

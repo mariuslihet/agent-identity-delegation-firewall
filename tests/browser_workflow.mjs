@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import {readdir, readFile, writeFile} from "node:fs/promises";
 import {join} from "node:path";
 
-const [debugPort, dashboard, downloadPath, evidencePath] = process.argv.slice(2);
+const [debugPort, dashboard, downloadPath, evidencePath, batchRequest] = process.argv.slice(2);
 const target = (await (await fetch(`http://127.0.0.1:${debugPort}/json/list`)).json())
   .find((entry) => entry.type === "page");
 assert.ok(target?.webSocketDebuggerUrl);
@@ -138,7 +138,13 @@ try {
   const operator = await evaluate("document.getElementById('operator').value");
   assert.match(operator, /^op-[a-f0-9]{16}$/);
   assert.equal(await evaluate("document.getElementById('operator').readOnly"), true);
-  await evaluate("document.querySelector('.approval button').click()");
+  await evaluate(`(() => {
+    const schedule = [...document.querySelectorAll(".approval details")]
+      .find((detail) => detail.querySelector("summary")?.textContent === "Set an execution window");
+    schedule.open = true;
+    schedule.querySelectorAll("input")[1].value = "60";
+    schedule.querySelector("form").requestSubmit();
+  })()`);
   await until("document.getElementById('queue').textContent.includes('No approvals match')");
   await evaluate(`document.getElementById("approval-readiness").value = "";
     document.getElementById("approval-due").value = "";
@@ -342,9 +348,13 @@ try {
   await until("!document.getElementById('scenario-actions').hidden && !document.querySelector('#runner button[type=submit]').disabled");
   await view("approvals");
   await until("document.querySelector('.approval .state-text')?.textContent === 'pending'");
-  await evaluate(`document.querySelector(".approval form").closest("details").open = true;
-    document.querySelector(".approval form input").value = "The pending status request is no longer needed";
-    document.querySelector(".approval form button").click()`);
+  await evaluate(`(() => {
+    const dismiss = [...document.querySelectorAll(".approval details")]
+      .find((detail) => detail.querySelector("summary")?.textContent === "Dismiss request");
+    dismiss.open = true;
+    dismiss.querySelector("input").value = "The pending status request is no longer needed";
+    dismiss.querySelector("form").requestSubmit();
+  })()`);
   await until("document.querySelector('.approval .state-text')?.textContent === 'dismissed'");
   const archived = await submit("/api/scenario", {case: "archive", note: "Original reviewed catalogue text"});
   const draft = archived.continuation;
@@ -401,27 +411,43 @@ try {
   await until("document.querySelectorAll('#record-versions tr').length === 5");
   await evaluate("document.querySelector('#record-versions button').click()");
   await until("document.getElementById('record-content-text').textContent === 'Second catalogue revision'");
-  const suspension = await submit("/api/permissions/suspend", {
-    identity_id: archived.write.identity_id,
-    reason: "Review the catalogue worker",
-  });
-  assert.equal(suspension.status, "enabled");
-  await view("workflows?" + new URLSearchParams({workflow: archived.workflow, run: archived.run}));
+  const archiveView = "workflows?" + new URLSearchParams({workflow: archived.workflow, run: archived.run});
+  await view(archiveView);
+  const manageBranch = "Array.from(document.querySelectorAll('#chain a')).find((link) => link.hash.endsWith(" +
+    JSON.stringify("identity=" + archived.write.identity_id) + "))";
+  await until(manageBranch);
+  await evaluate(manageBranch + ".click()");
+  await until("!document.getElementById('permissions').hidden");
+  assert.equal(await evaluate("document.getElementById('permission-identity').value"), archived.write.identity_id);
+  await evaluate(`document.getElementById("permission-reason").value = "Review the catalogue worker";
+    document.querySelector("#permission-form button").click()`);
+  await until("document.getElementById('active-permission-controls').textContent.includes('Identity branch suspended')");
+  assert.ok(await evaluate("document.querySelector('#active-permission-controls a[href*=sequence]')?.hash"));
+  await view(archiveView);
   await until("document.getElementById('chain').textContent.includes('suspended')");
   await evaluate(`document.getElementById("identity-lifecycle").open = true;
     document.getElementById("identity-state").value = "suspended";
     document.getElementById("identity-state").dispatchEvent(new Event("change"))`);
   assert.match(await evaluate("document.getElementById('identity-rows').textContent"), /Suspended directly/);
-  const released = await submit("/api/permissions/release", {
-    control_type: "identity_suspension", control_id: suspension.control_id, reason: "Catalogue worker reviewed",
-  });
-  assert.equal(released.status, "released");
-  await evaluate("document.getElementById('refresh').click()");
+  await view("permissions");
+  await until("document.querySelector('#active-permission-controls details')");
+  await evaluate(`document.querySelector("#active-permission-controls details").open = true;
+    document.querySelector("#active-permission-controls input").value = "Catalogue worker reviewed";
+    document.querySelector("#active-permission-controls button").click()`);
+  await until("document.getElementById('active-permission-controls').textContent.includes('No active permission controls')");
+  await view(archiveView);
   await until("document.getElementById('chain').querySelectorAll('li').length === 3 && !document.getElementById('chain').textContent.includes('suspended')");
-  const delegationRule = await submit("/api/permissions/step-up", {
-    target: draft.target, verb: "read", operation: "delegate", role: "worker", reason: "Review catalogue delegation",
-  });
-  assert.equal(delegationRule.status, "enabled");
+  await view("permissions");
+  await evaluate(`const controlType = document.getElementById("permission-mode");
+    controlType.value = "step-up";
+    controlType.dispatchEvent(new Event("change"));
+    document.getElementById("permission-operation").value = "delegate";
+    document.getElementById("permission-target").value = ${JSON.stringify(draft.target)};
+    document.getElementById("permission-verb").value = "read";
+    document.getElementById("permission-role").value = "worker";
+    document.getElementById("permission-reason").value = "Review catalogue delegation";
+    document.querySelector("#permission-form button").click()`);
+  await until("document.getElementById('active-permission-controls').textContent.includes('Review catalogue delegation')");
   const childRequest = {
     binding: draft.binding, child_agent: "assistant_cataloguer", child_instance: crypto.randomUUID(), role: "worker",
     grant: [{resource: draft.target, action: "read"}], ttl_ms: 30000,
@@ -435,14 +461,97 @@ try {
     document.getElementById("approval-status").value = "";
     document.getElementById("approval-filter").requestSubmit()`);
   await until("document.querySelector('.approval strong')?.textContent.includes('Delegate to assistant_cataloguer')");
+  const freeze = await submit("/api/permissions/restrict", {
+    identity_id: archived.write.identity_id, operation: "delegate", reason: "Freeze the catalogue branch",
+  });
+  assert.equal(freeze.status, "enabled");
+  await evaluate("document.getElementById('refresh').click()");
+  await until("document.querySelector('.approval')?.textContent.includes('Permission restricted for this branch')");
+  assert.equal(await evaluate("Array.from(document.querySelectorAll('.approval button')).some((button) => button.textContent === 'Approve')"), false);
+  const unfrozen = await submit("/api/permissions/release", {
+    control_type: "identity_restriction", control_id: freeze.control_id, reason: "Catalogue branch reviewed",
+  });
+  assert.equal(unfrozen.status, "released");
+  const freshDelegation = await submit("/api/agent/delegate", {...childRequest, nonce: crypto.randomUUID()}, draft.token);
+  assert.notEqual(freshDelegation.approval_id, delegationPending.approval_id);
+  await evaluate("document.getElementById('refresh').click()");
+  await until("document.querySelector('.approval button')?.textContent === 'Approve'");
   await evaluate("document.querySelector('.approval button').click()");
   await until("document.querySelector('.approval .state-text')?.textContent === 'approved'");
   const delegated = await submit("/api/agent/delegate", {
-    ...childRequest, nonce: crypto.randomUUID(), approval_id: delegationPending.approval_id,
+    ...childRequest, nonce: crypto.randomUUID(), approval_id: freshDelegation.approval_id,
   }, draft.token);
   assert.equal(delegated.status, "issued");
   await evaluate("document.getElementById('refresh').click()");
   await until("document.querySelector('.approval .state-text')?.textContent === 'consumed'");
+  const {token: batchToken, ...batch} = JSON.parse(await readFile(batchRequest, "utf8"));
+  const pendingBatch = await submit("/api/agent/batch", {...batch, nonce: crypto.randomUUID()}, batchToken);
+  assert.equal(pendingBatch.status, "approval_required");
+  await evaluate(`document.getElementById("approval-workflow").value = "browser_batch";
+    document.getElementById("approval-kind").value = "batch";
+    document.getElementById("approval-filter").requestSubmit()`);
+  await until("document.querySelector('.approval strong')?.textContent === 'Change 2 records'");
+  await evaluate("document.querySelector('.approval button').click()");
+  await until("document.querySelector('.approval .state-text')?.textContent === 'approved'");
+  const appliedBatch = await submit("/api/agent/batch", {
+    ...batch, nonce: crypto.randomUUID(), approval_id: pendingBatch.approval_id,
+  }, batchToken);
+  assert.equal(appliedBatch.status, "allowed");
+  assert.equal(appliedBatch.changes.length, 2);
+  await evaluate("document.getElementById('refresh').click()");
+  await until("document.querySelector('.approval .state-text')?.textContent === 'consumed'");
+  const pendingGroup = [];
+  for (const suffix of ["first", "second"]) {
+    const staged = await submit("/api/agent/batch", {
+      ...batch, nonce: crypto.randomUUID(), intent: "Review the " + suffix + " later request",
+    }, batchToken);
+    assert.equal(staged.status, "approval_required");
+    pendingGroup.push(staged.approval_id);
+  }
+  assert.notEqual(pendingGroup[0], pendingGroup[1]);
+  await evaluate("document.getElementById('refresh').click()");
+  await until("document.querySelectorAll('.approval-selection').length === 2");
+  await evaluate(`document.querySelectorAll(".approval-selection").forEach((input) => input.click());
+    document.getElementById("dismiss-selected-reason").value = "Consolidate the later batches";
+    document.querySelector("#dismiss-selected-form button").click()`);
+  await until("Array.from(document.querySelectorAll('.approval .state-text')).filter((item) => item.textContent === 'dismissed').length === 2");
+  await view("launch");
+  await until("document.getElementById('launch-role').options.length && document.querySelector('.launch-scope-resource')");
+  await evaluate(`document.getElementById("launch-workflow").value = "browser_custom";
+    document.getElementById("launch-agent").value = "template_reader";
+    document.getElementById("launch-role").value = "worker";
+    document.querySelector(".launch-scope-resource").value = "endpoint:local/workflow/status";
+    document.getElementById("launch-template-name").value = "browser-reader";
+    document.getElementById("save-launch-template").click()`);
+  await until("document.getElementById('launch-template').value === 'browser-reader'");
+  const runtime = Object.fromEntries(await Promise.all(["prompt", "model", "tools"].map(async (item) => {
+    const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(item + "-browser-context"));
+    return [item + "_sha256", Buffer.from(bytes).toString("hex")];
+  })));
+  const launchIdentityPolicy = {owner: "browser_operator", purpose: "Read this run", tier: "low", runtime, audiences: ["execute"]};
+  await evaluate("document.getElementById('launch-identity-policy').value = " + JSON.stringify(JSON.stringify(launchIdentityPolicy)));
+  await evaluate("document.getElementById('start-workflow').click()");
+  await until("document.getElementById('agent-credential').value.length > 0");
+  const firstBinding = JSON.parse(await evaluate("document.getElementById('launch-binding').textContent"));
+  assert.deepEqual(firstBinding.runtime, runtime);
+  const firstCredential = await evaluate("document.getElementById('agent-credential').value");
+  const scopedRead = await submit("/api/agent/execute", {
+    binding: firstBinding, nonce: crypto.randomUUID(), target: "endpoint:local/workflow/status",
+    verb: "read", params: {}, intent: "Inspect the launched workflow",
+  }, firstCredential);
+  assert.equal(scopedRead.status, "approval_required");
+  await evaluate("document.getElementById('start-workflow').click()");
+  await until("document.getElementById('agent-credential').value.length > 0 && document.getElementById('launch-binding').textContent.includes('browser_custom')");
+  const newBinding = JSON.parse(await evaluate("document.getElementById('launch-binding').textContent"));
+  assert.notEqual(newBinding.run, firstBinding.run);
+  await evaluate("document.getElementById('open-launched-workflow').click()");
+  await until("document.getElementById('workflow-label').textContent.includes('browser_custom')");
+  assert.equal(await evaluate("document.getElementById('agent-credential').value"), "");
+  await view("policy-lab");
+  await evaluate("document.querySelector('#policy-replay-form button').click()");
+  await until("document.getElementById('policy-replay-result').textContent.includes('changed requirements across')");
+  assert.ok(await evaluate("document.querySelector('#policy-replay-result a[href*=sequence]')?.hash"));
+  await view("approvals");
   await evaluate("document.getElementById('forget-access').click()");
   await until("!document.getElementById('access-panel').hidden && !localStorage.getItem('aidfw-operator')");
   await command("Page.navigate", {url: dashboard});

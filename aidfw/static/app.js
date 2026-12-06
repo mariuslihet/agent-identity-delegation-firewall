@@ -7,7 +7,7 @@ const make = (tag, text, className) => {
   if (className) node.className = className;
   return node;
 };
-const names = {overview: "Overview", workflows: "Workflows", records: "Records", approvals: "Approvals", scenarios: "Scenario lab", "policy-lab": "Policy lab",
+const names = {overview: "Overview", workflows: "Workflows", launch: "Start workflow", permissions: "Permissions", records: "Records", approvals: "Approvals", scenarios: "Scenario lab", "policy-lab": "Policy lab",
   audit: "Audit ledger", telemetry: "Telemetry", runtime: "Runtime & policy"};
 const fragment = location.hash.slice(1);
 const credentialFormat = /^[A-Za-z0-9_-]{43}$/;
@@ -47,6 +47,12 @@ let auditScope = "";
 let auditSequence = "";
 let continuation;
 let nextWorkflow, nextApproval, nextAudit;
+const selectedApprovalIds = new Set();
+let permissionListRequest = 0;
+let launchTemplates = [];
+let loadedLaunchTemplate;
+let launchAttempt;
+let launchViewVersion = 0;
 const listVersions = {workflows: 0, approvals: 0, audit: 0, telemetry: 0};
 let auditEvents = [];
 let previewVersion = 0;
@@ -107,6 +113,7 @@ function connection(label) {
 
 function reportError(error) {
   if (error.status === 401) {
+    clearLaunchResult();
     byId("access-panel").hidden = false;
     for (const section of document.querySelectorAll("[data-screen]")) section.hidden = true;
     connection("Access required");
@@ -126,6 +133,10 @@ async function act(button, callback) {
 }
 
 function showView(view, focus = false) {
+  if (view !== "launch") {
+    launchViewVersion++;
+    clearLaunchResult();
+  }
   activeView = view;
   for (const section of document.querySelectorAll("[data-screen]")) section.hidden = section.dataset.screen !== view;
   for (const link of document.querySelectorAll("[data-view]")) {
@@ -181,6 +192,12 @@ function route(fragment) {
   if (view === "records") {
     const target = new URLSearchParams(query).get("target");
     recordTarget = target?.startsWith("record:") && target.length <= 400 ? target : "";
+  }
+  if (view === "permissions") {
+    const identity = new URLSearchParams(query).get("identity");
+    byId("permission-identity").value = identity && identifierFormat.test(identity) ? identity : "";
+    if (identity) byId("permission-mode").value = "suspend";
+    updatePermissionFields();
   }
   return view;
 }
@@ -256,6 +273,7 @@ function paintChart() {
 }
 
 function approvalTitle(snapshot, fallback) {
+  if (snapshot?.batch_items) return "Change " + snapshot.batch_items.length + " records";
   const delegation = snapshot?.delegation_request;
   if (delegation) return "Delegate to " + delegation.child.agent + " · " + delegation.role;
   const scope = snapshot?.requested_scope;
@@ -419,6 +437,12 @@ async function showChain() {
       else if (entry.suspended) headline.append(stateText("suspended"));
       else if (entry.suspension_inherited) headline.append(stateText("ancestor_suspended"));
       if (entry.provenance_marked) headline.append(stateText("untrusted"));
+      if (entry.revoked == null && !entry.revocation_inherited && entry.exp > Date.now()) {
+        const manage = make("a", "Manage branch");
+        manage.href = "#permissions?" + new URLSearchParams({identity: entry.id});
+        manage.setAttribute("aria-label", "Manage permissions for " + entry.agent);
+        headline.append(manage);
+      }
       row.append(headline, detail("Scope and attenuation", {
         identity: entry.id, instance: entry.instance, session: entry.session_id,
         expires: date(entry.exp), scopes: entry.scopes, attenuation: entry.attenuation,
@@ -450,6 +474,17 @@ async function showChain() {
   byId("workflow-notes").replaceChildren(...notes);
 }
 
+function updateApprovalSelection() {
+  const selected = selectedApprovalIds.size;
+  const reachedLimit = selected >= 20;
+  byId("dismiss-selected-form").hidden = !selected;
+  byId("selected-approval-count").textContent = selected + (selected === 1 ? " request selected" : " requests selected")
+    + (reachedLimit ? " · Selection limit reached" : "");
+  for (const checkbox of document.querySelectorAll(".approval-selection")) {
+    checkbox.disabled = reachedLimit && !checkbox.checked;
+  }
+}
+
 async function showApprovals(before) {
   const version = ++listVersions.approvals;
   const query = new URLSearchParams({limit: "30"});
@@ -462,17 +497,25 @@ async function showApprovals(before) {
   if (before) query.set("before", before);
   const report = await request("/api/approvals?" + query);
   if (version !== listVersions.approvals) return;
-  if (!before) byId("queue").replaceChildren();
+  if (!before) {
+    selectedApprovalIds.clear();
+    byId("dismiss-selected-form").reset();
+    byId("queue").replaceChildren();
+  }
   for (const item of report.approvals) {
     const row = make("article", undefined, "approval");
     const head = make("div", undefined, "approval-head");
     const title = make("div");
     const delegation = item.snapshot?.delegation_request;
     title.append(make("strong", approvalTitle(item.snapshot, "Approval integrity needs review")),
-      make("small", "Expires " + date(item.expires) + " · " + (item.snapshot?.tier || "unverified") + " impact"));
+      make("small", "Expires " + date(item.usable_until ?? item.expires) + " · " + (item.snapshot?.tier || "unverified") + " impact"));
+    if (item.review_state === "scheduled") title.append(make("small", "Available from " + date(item.usable_from)));
     if (delegation) {
       title.append(make("small", delegation.granted_scopes.length + " granted scopes · Requested lifetime " +
         delegation.requested_ttl_ms / 1000 + " s"));
+    }
+    if (item.snapshot?.batch_items) {
+      title.append(make("small", item.snapshot.batch_items.map(({scope}) => scope.action + " " + scope.resource).join(" · ")));
     }
     if (item.snapshot?.binding) {
       const {workflow, run} = item.snapshot.binding;
@@ -483,12 +526,24 @@ async function showApprovals(before) {
     head.append(title, stateText(item.status));
     row.append(head);
     const reviewNotes = {paused: "Workflow paused", locked: "Workspace locked", held: "Resource on hold", suspended: "Identity branch suspended",
+      restricted: "Permission restricted for this branch", budget: "Insufficient workflow budget",
       stale: "A control changed. Request fresh approval."};
     if (reviewNotes[item.review_state]) row.append(make("small", reviewNotes[item.review_state]));
     if (item.snapshot?.step_up_rules?.length) row.append(make("small", "Scoped permission rules require this approval."));
     if (item.snapshot?.assessment?.rationale) row.append(make("small", item.snapshot.assessment.rationale));
     row.append(detail("Review approval context", item));
     if (item.status === "pending" && item.integrity === "verified") {
+      const label = make("label", undefined, "checkbox");
+      const checkbox = make("input", undefined, "approval-selection");
+      checkbox.type = "checkbox";
+      checkbox.setAttribute("aria-label", "Select " + approvalTitle(item.snapshot, "request") + " for dismissal");
+      checkbox.addEventListener("change", () => {
+        if (checkbox.checked) selectedApprovalIds.add(item.id);
+        else selectedApprovalIds.delete(item.id);
+        updateApprovalSelection();
+      });
+      label.append(checkbox, document.createTextNode("Select for dismissal"));
+      row.append(label);
       const actions = make("div", undefined, "toolbar");
       for (const decision of item.review_state === "ready" ? ["approved", "denied"] : ["denied"]) {
         const button = make("button", decision === "approved" ? "Approve" : "Deny", "button " + (decision === "approved" ? "primary" : "danger"));
@@ -503,6 +558,38 @@ async function showApprovals(before) {
         actions.append(button);
       }
       row.append(actions);
+      if (item.review_state === "ready") {
+        const schedule = make("details");
+        const form = make("form");
+        const delayLabel = make("label", "Wait before activation (seconds)");
+        const delay = make("input");
+        delay.type = "number";
+        delay.min = "0";
+        delay.required = true;
+        delay.value = "0";
+        delayLabel.append(delay);
+        const windowLabel = make("label", "Execution window (seconds, optional)");
+        const windowLength = make("input");
+        windowLength.type = "number";
+        windowLength.min = "1";
+        windowLabel.append(windowLength);
+        const submit = make("button", "Schedule approval", "button primary");
+        submit.type = "submit";
+        form.append(delayLabel, windowLabel, submit);
+        form.addEventListener("submit", (event) => {
+          event.preventDefault();
+          void act(submit, async () => {
+            const result = await request("/api/approval", {
+              id: item.id, decision: "approved", delay_ms: Number(delay.value) * 1000,
+              ...(windowLength.value ? {execution_window_ms: Number(windowLength.value) * 1000} : {}),
+            });
+            message(result.constraint || "Approval scheduled.");
+            await refresh();
+          });
+        });
+        schedule.append(make("summary", "Set an execution window"), form);
+        row.append(schedule);
+      }
     }
     const close = {approved: ["withdraw", "Withdraw approval", "withdrawn"],
       pending: ["dismiss", "Dismiss request", "dismissed"]}[item.status];
@@ -532,8 +619,215 @@ async function showApprovals(before) {
     byId("queue").append(row);
   }
   if (!byId("queue").children.length) byId("queue").append(empty("No approvals match this view."));
+  updateApprovalSelection();
   nextApproval = report.next_before;
   byId("older-approvals").hidden = !nextApproval;
+}
+
+function updatePermissionFields() {
+  const mode = byId("permission-mode").value;
+  const workspaceRule = mode === "step-up";
+  const scoped = workspaceRule || mode === "restrict";
+  byId("permission-identity-field").hidden = workspaceRule;
+  byId("permission-identity").required = !workspaceRule;
+  byId("permission-scope-fields").hidden = !scoped;
+  byId("permission-target").required = scoped;
+  byId("permission-role-field").hidden = !workspaceRule;
+  const operation = byId("permission-operation");
+  operation.options[0].disabled = workspaceRule;
+  if (workspaceRule && operation.value === "both") operation.value = "execute";
+}
+
+async function showPermissions() {
+  const version = ++permissionListRequest;
+  const report = await request("/api/permission-controls");
+  if (version !== permissionListRequest) return;
+  byId("permission-identities").replaceChildren(...report.identity_choices.map((item) =>
+    new Option(item.agent + " · " + item.workflow + " · " + item.role, item.id)));
+  byId("permission-roles").replaceChildren(...report.roles.map((role) => new Option(role, role)));
+  const active = byId("active-permission-controls");
+  const groups = [
+    ["identity_suspension", report.identity_suspensions],
+    ["identity_restriction", report.identity_restrictions],
+    ["step_up_rule", report.step_up_rules],
+  ];
+  active.replaceChildren();
+  for (const [type, controls] of groups) {
+    for (const control of controls) {
+      const row = make("article", undefined, "permission-control");
+      const title = type === "identity_suspension" ? "Identity branch suspended"
+        : type === "step_up_rule" ? "Approval required" : control.resource ? "Branch permission restricted" : "Delegation frozen";
+      row.append(make("h3", title));
+      const context = [control.resource, control.resource && (control.action || "All actions"),
+        control.subtree && "Includes child paths", control.operation && readable(control.operation),
+        control.role && "Role " + control.role].filter(Boolean);
+      if (context.length) row.append(make("p", context.join(" · ")));
+      row.append(make("p", control.reason + " · " + (control.expires === null ? "Until released" : "Expires " + date(control.expires))));
+      const links = make("div", undefined, "toolbar");
+      if (control.identity_id) {
+        const branch = make("a", "Open workflow");
+        branch.href = workflowFragment(control.workflow, control.run);
+        row.append(make("p", control.identity_id, "empty"));
+        links.append(branch);
+      }
+      const audit = make("a", "Signed event");
+      audit.href = auditFragment("", control.audit_sequence);
+      links.append(audit);
+      row.append(links);
+      const details = make("details");
+      const form = make("form");
+      const label = make("label", "Reason for release");
+      const reason = make("input");
+      reason.required = true;
+      reason.maxLength = 500;
+      label.append(reason);
+      const submit = make("button", "Release control", "button secondary");
+      submit.type = "submit";
+      form.append(label, submit);
+      form.addEventListener("submit", (event) => {
+        event.preventDefault();
+        void act(submit, async () => {
+          const result = await request("/api/permissions/release", {
+            control_type: type, control_id: control.control_id, reason: reason.value.trim()
+          });
+          message(result.constraint || "Permission control released.");
+          if (result.status === "released" || result.code === "PERMISSION_CONTROL_INACTIVE") await showPermissions();
+        });
+      });
+      details.append(make("summary", "Release control"), form);
+      row.append(details);
+      active.append(row);
+    }
+  }
+  if (!active.children.length) active.append(empty("No active permission controls."));
+}
+
+function clearLaunchResult() {
+  byId("agent-credential").value = "";
+  byId("launch-binding").textContent = "";
+  byId("launch-handoff").hidden = true;
+  byId("launch-result").hidden = true;
+}
+
+function addLaunchScope(value) {
+  const list = byId("launch-grant");
+  if (list.children.length >= 64) return;
+  const row = make("div", undefined, "launch-scope");
+  const resourceLabel = make("label", "Resource");
+  const resource = make("input");
+  resource.className = "launch-scope-resource";
+  resource.required = true;
+  resource.maxLength = 400;
+  resource.placeholder = "record:workspace/catalogue/item";
+  resource.value = value?.resource ?? "";
+  resourceLabel.append(resource);
+  const actionLabel = make("label", "Action");
+  const action = make("select", undefined, "launch-scope-action");
+  for (const verb of ["read", "write", "delete", "execute"]) action.add(new Option(readable(verb), verb));
+  action.value = value?.action ?? "read";
+  actionLabel.append(action);
+  const subtreeLabel = make("label", undefined, "checkbox");
+  const subtree = make("input", undefined, "launch-scope-subtree");
+  subtree.type = "checkbox";
+  subtree.checked = Boolean(value?.subtree);
+  subtreeLabel.append(subtree, document.createTextNode("Include child paths"));
+  const boundLabel = make("label", "Maximum bytes (optional)");
+  const bound = make("input", undefined, "launch-scope-bytes");
+  bound.type = "number";
+  bound.min = "1";
+  bound.step = "1";
+  bound.value = value?.max_bytes ?? "";
+  boundLabel.append(bound);
+  const remove = make("button", "Remove capability", "button secondary");
+  remove.type = "button";
+  remove.addEventListener("click", () => {
+    row.remove();
+    if (!list.children.length) addLaunchScope();
+    byId("add-launch-scope").disabled = false;
+    showLaunchSource();
+  });
+  row.append(resourceLabel, actionLabel, subtreeLabel, boundLabel, remove);
+  list.append(row);
+  byId("add-launch-scope").disabled = list.children.length >= 64;
+}
+
+function launchProfile() {
+  const grant = Array.from(byId("launch-grant").children, (row) => {
+    const bytes = row.querySelector(".launch-scope-bytes");
+    const scope = {
+      resource: row.querySelector(".launch-scope-resource").value.trim(),
+      action: row.querySelector(".launch-scope-action").value,
+      subtree: row.querySelector(".launch-scope-subtree").checked
+    };
+    if (bytes.value) scope.max_bytes = bytes.valueAsNumber;
+    return scope;
+  });
+  return {workflow: byId("launch-workflow").value.trim(), agent: byId("launch-agent").value.trim(),
+    role: byId("launch-role").value, ttl_ms: byId("launch-ttl").valueAsNumber, grant};
+}
+
+function profileKey(profile) {
+  return JSON.stringify([profile.workflow, profile.agent, profile.role, profile.ttl_ms,
+    profile.grant.map((scope) => [scope.resource, scope.action, Boolean(scope.subtree), scope.max_bytes ?? null])]);
+}
+
+function showLaunchSource() {
+  const usesTemplate = loadedLaunchTemplate && profileKey(launchProfile()) === profileKey(loadedLaunchTemplate.profile);
+  byId("launch-source").textContent = usesTemplate ? "Starts a fresh run from the saved template." : "Starts a run from the current settings.";
+}
+
+function selectLaunchTemplate(template) {
+  loadedLaunchTemplate = template;
+  byId("archive-launch-template").hidden = !template;
+  byId("launch-template-name").value = template?.template_id ?? "";
+  if (template) {
+    const profile = template.profile;
+    byId("launch-workflow").value = profile.workflow;
+    byId("launch-agent").value = profile.agent;
+    byId("launch-role").value = profile.role;
+    byId("launch-ttl").value = profile.ttl_ms;
+    byId("launch-grant").replaceChildren();
+    profile.grant.forEach(addLaunchScope);
+  }
+  showLaunchSource();
+}
+
+async function loadLauncher(savedId) {
+  const report = await request("/api/workflow/templates");
+  launchTemplates = report.templates;
+  const role = byId("launch-role");
+  const requestedRole = role.value || "worker";
+  role.replaceChildren(...report.roles.map((item) => new Option(item, item)));
+  if (report.roles.includes(requestedRole)) role.value = requestedRole;
+  const ttl = byId("launch-ttl");
+  ttl.max = report.max_ttl_ms;
+  if (!byId("launch-grant").children.length) {
+    addLaunchScope();
+    ttl.value = Math.min(60000, report.max_ttl_ms);
+  }
+  const select = byId("launch-template");
+  select.replaceChildren(new Option("Custom workflow", ""), ...launchTemplates.map((item) =>
+    new Option(item.template_id, item.template_id)));
+  if (savedId) selectLaunchTemplate(launchTemplates.find((item) => item.template_id === savedId));
+  const currentId = loadedLaunchTemplate?.template_id || "";
+  select.value = launchTemplates.some((item) => item.template_id === currentId) ? currentId : "";
+  showLaunchSource();
+}
+
+function showLaunchedWorkflow(result) {
+  const identity = result.identity || result;
+  byId("launch-summary").textContent = identity.workflow + " · Run " + identity.run +
+    (result.token ? " · Credential expires " + date(identity.exp) : "");
+  byId("open-launched-workflow").href = workflowFragment(identity.workflow, identity.run);
+  byId("launch-result").hidden = false;
+  byId("launch-handoff").hidden = !result.token;
+  byId("agent-credential").value = result.token || "";
+  if (result.token) {
+    const {agent, instance, workflow, run, session_id} = identity;
+    const binding = {agent, instance, workflow, run, session_id};
+    if (identity.identity_policy) binding.runtime = identity.identity_policy.runtime;
+    byId("launch-binding").textContent = pretty(binding);
+  }
 }
 
 async function loadAudit(before) {
@@ -1004,6 +1298,8 @@ async function loadView() {
   try {
     if (view === "overview" && snapshot) showOverview();
     if (view === "workflows") await loadWorkflows();
+    if (view === "launch") await loadLauncher();
+    if (view === "permissions") await showPermissions();
     if (view === "records") {
       const currentPlan = activeRecovery?.plan_id;
       await Promise.all([loadRecords(), loadRecordHistory(), loadRecoveryList(),
@@ -1083,6 +1379,10 @@ window.addEventListener("storage", (event) => {
   }
 });
 window.addEventListener("resize", paintChart);
+window.addEventListener("pagehide", () => {
+  launchViewVersion++;
+  clearLaunchResult();
+});
 byId("nav-toggle").addEventListener("click", (event) => {
   const open = byId("navigation").classList.toggle("open");
   event.currentTarget.setAttribute("aria-expanded", String(open));
@@ -1188,6 +1488,115 @@ byId("copy-workflow-link").addEventListener("click", async () => {
   }
 });
 byId("approval-status").addEventListener("change", () => { void act(null, () => showApprovals()); });
+byId("dismiss-selected-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const approvalIds = [...selectedApprovalIds];
+  if (!approvalIds.length) return;
+  const reason = byId("dismiss-selected-reason").value.trim();
+  void act(event.submitter, async () => {
+    const result = await request("/api/approval/dismiss-bulk", {approval_ids: approvalIds, reason});
+    message(result.constraint || "Dismissed " + result.approval_ids.length + " pending requests.");
+    await refresh();
+  });
+});
+byId("permission-mode").addEventListener("change", updatePermissionFields);
+byId("add-launch-scope").addEventListener("click", () => {
+  addLaunchScope();
+  showLaunchSource();
+});
+byId("launch-form").addEventListener("input", showLaunchSource);
+byId("launch-template").addEventListener("change", (event) => {
+  selectLaunchTemplate(launchTemplates.find((item) => item.template_id === event.currentTarget.value));
+});
+byId("launch-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const profile = launchProfile();
+  if (event.submitter?.id === "save-launch-template") {
+    const name = byId("launch-template-name").value.trim();
+    const revision = loadedLaunchTemplate?.template_id === name ? loadedLaunchTemplate.revision : 0;
+    void act(event.submitter, async () => {
+      if (!name) throw new Error("Enter a template name before saving.");
+      const result = await request("/api/workflow/templates/save", {template_id: name, expected_revision: revision, profile});
+      message(result.constraint || "Workflow template saved.");
+      if (result.status === "saved") await loadLauncher(name);
+    });
+    return;
+  }
+  const template = loadedLaunchTemplate;
+  const selection = template && profileKey(template.profile) === profileKey(profile)
+    ? {template_id: template.template_id, revision: template.revision} : {profile};
+  const identityPolicy = byId("launch-identity-policy").value.trim();
+  if (identityPolicy) {
+    try { selection.identity_policy = JSON.parse(identityPolicy); }
+    catch {
+      message("Enter a valid JSON identity policy.");
+      return;
+    }
+  }
+  const key = JSON.stringify(selection);
+  if (launchAttempt?.key !== key) launchAttempt = {key, id: crypto.randomUUID()};
+  const requestId = launchAttempt.id, version = launchViewVersion, operatorAccess = credential;
+  clearLaunchResult();
+  void act(event.submitter, async () => {
+    const result = await request("/api/workflow/start", {...selection, request_id: requestId});
+    if (launchAttempt?.id === requestId && (result.status === "issued" || result.code === "WORKFLOW_ALREADY_STARTED")) {
+      launchAttempt = null;
+    }
+    if (activeView !== "launch" || version !== launchViewVersion || credential !== operatorAccess) return;
+    message(result.constraint || "Workflow started.");
+    if (result.status === "issued" || result.code === "WORKFLOW_ALREADY_STARTED") showLaunchedWorkflow(result);
+  });
+});
+byId("archive-launch-template").addEventListener("click", (event) => {
+  const template = loadedLaunchTemplate;
+  if (!template) return;
+  void act(event.currentTarget, async () => {
+    const result = await request("/api/workflow/templates/archive", {
+      template_id: template.template_id, expected_revision: template.revision
+    });
+    message(result.constraint || "Workflow template archived.");
+    if (result.status === "archived") {
+      selectLaunchTemplate();
+      await loadLauncher();
+    }
+  });
+});
+byId("copy-agent-credential").addEventListener("click", async () => {
+  const field = byId("agent-credential");
+  if (!field.value) return;
+  try {
+    await navigator.clipboard.writeText(field.value);
+    message("Agent credential copied.");
+  } catch {
+    field.select();
+    message("Agent credential selected. Use your keyboard’s copy command.");
+  }
+});
+byId("permission-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const mode = byId("permission-mode").value;
+  const duration = byId("permission-minutes");
+  const body = {reason: byId("permission-reason").value.trim(),
+    duration_minutes: duration.value === "" ? null : duration.valueAsNumber};
+  if (mode !== "step-up") body.identity_id = byId("permission-identity").value.trim();
+  if (mode === "restrict" || mode === "step-up") {
+    body.target = byId("permission-target").value.trim();
+    body.verb = byId("permission-verb").value || null;
+    body.subtree = byId("permission-subtree").checked;
+    body.operation = byId("permission-operation").value;
+  }
+  if (mode === "step-up") body.role = byId("permission-role").value.trim() || null;
+  if (mode === "freeze") body.operation = "delegate";
+  void act(event.submitter, async () => {
+    const path = mode === "freeze" ? "restrict" : mode;
+    const result = await request("/api/permissions/" + path, body);
+    message(result.constraint || "Permission control enabled.");
+    if (result.status === "enabled") {
+      byId("permission-reason").value = "";
+      await showPermissions();
+    }
+  });
+});
 byId("record-search-form").addEventListener("submit", (event) => {
   event.preventDefault();
   void act(event.submitter, () => loadRecords());
@@ -1389,6 +1798,28 @@ byId("compare-form").addEventListener("submit", (event) => {
     const comparison = await request("/api/workflow/compare?" +
       new URLSearchParams({left_workflow, left_run, right_workflow, right_run}));
     showComparison(comparison);
+  });
+});
+byId("policy-replay-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  void act(event.submitter, async () => {
+    let candidate;
+    try { candidate = JSON.parse(byId("policy-replay-candidate").value); }
+    catch { throw new Error("Enter a valid JSON candidate policy."); }
+    const report = await request("/api/policy/replay", {candidate, limit: byId("policy-replay-limit").valueAsNumber});
+    const result = byId("policy-replay-result");
+    const summary = report.results.length ? report.changed + " changed requirements across " + report.results.length + " recorded decisions."
+      : "No recorded execution decisions to compare.";
+    result.replaceChildren(make("p", summary));
+    for (const item of report.results) {
+      if (item.historical_requirement === item.candidate_requirement) continue;
+      const link = make("a", "Audit event #" + item.sequence);
+      link.href = auditFragment("", item.sequence);
+      const row = make("p", item.action + " " + item.resource + " · " + readable(item.historical_requirement) +
+        " to " + readable(item.candidate_requirement) + " · ");
+      row.append(link);
+      result.append(row);
+    }
   });
 });
 byId("approval-filter").addEventListener("submit", (event) => {

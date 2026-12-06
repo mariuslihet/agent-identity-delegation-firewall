@@ -196,7 +196,16 @@ def test_real_browser_renders_chain_and_completes_an_approval(tmp_path):
     downloads.mkdir()
     evidence = Path(os.environ["AIDFW_VISUAL_EVIDENCE"]) if "AIDFW_VISUAL_EVIDENCE" in os.environ else tmp_path / "screenshots"
     evidence.mkdir(parents=True, exist_ok=True)
-    server, secret = server_for(Firewall(tmp_path / "state"))
+    firewall = Firewall(tmp_path / "state")
+    owner = {"workflow": "browser_batch", "run": new_id(), "instance": new_id(), "agent": "browser_editor"}
+    actions = [{"target": "record:workspace/browser-batch/" + name, "verb": "write", "params": {"text": value}}
+               for name, value in (("alpha", "First browser batch record"), ("beta", "Second browser batch record"))]
+    identity = firewall.mint(owner, "operator", [{"resource": item["target"], "action": "write"} for item in actions], 600000)
+    assert identity["status"] == "issued"
+    batch_request = tmp_path / "agent-batch.json"
+    batch_request.write_text(json.dumps({"token": identity["token"], "binding": owner, "actions": actions,
+                                        "intent": "Store both browser batch records"}), encoding="utf-8")
+    server, secret = server_for(firewall)
     task = threading.Thread(target=server.serve_forever)
     task.start()
     process = None
@@ -216,7 +225,7 @@ def test_real_browser_renders_chain_and_completes_an_approval(tmp_path):
         port = port_file.read_text(encoding="utf-8").splitlines()[0]
         result = subprocess.run(
             ["node", str(Path(__file__).with_name("browser_workflow.mjs")), port,
-             f"http://127.0.0.1:{server.server_port}/#{secret}", str(downloads), str(evidence)],
+             f"http://127.0.0.1:{server.server_port}/#{secret}", str(downloads), str(evidence), str(batch_request)],
             text=True, capture_output=True, timeout=60,
         )
         assert result.returncode == 0, result.stderr

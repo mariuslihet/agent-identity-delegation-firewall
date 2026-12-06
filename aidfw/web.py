@@ -5,6 +5,7 @@ import os
 import socket
 import sys
 import threading
+import time
 import webbrowser
 from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -18,8 +19,10 @@ from .policy import Refusal, canonical, describe, positive_int
 from .permission_controls import controls
 from .records import compare_record_versions, record_history, record_listing, record_name, record_version
 from .recovery import inspect_plan, recent_plans
+from .replay import compare_audit_policy
 from .scenario import CASES, resume_scenario, run_scenario
 from .state import now_ms
+from .templates import active_templates
 
 
 STATIC = Path(__file__).with_name("static")
@@ -30,7 +33,7 @@ EVIDENCE_LIMIT = 16 * 1024 * 1024
 OPERATOR_READS = {"/api/overview", "/api/workflow", "/api/workflow/evidence", "/api/workflow/compare", "/api/workflows", "/api/audit", "/api/audit/event",
                   "/api/approvals", "/api/checkpoint", "/api/runtime", "/api/telemetry", "/api/policy/export",
                   "/api/records", "/api/record/history", "/api/record/version", "/api/record/compare",
-                  "/api/recovery/plans", "/api/recovery/plan", "/api/permission-controls"}
+                  "/api/recovery/plans", "/api/recovery/plan", "/api/permission-controls", "/api/workflow/templates"}
 DAY_MS = 86400000
 TELEMETRY_WINDOWS = {"24h": DAY_MS, "7d": 7 * DAY_MS, "30d": 30 * DAY_MS, "all": None}
 
@@ -69,7 +72,7 @@ def telemetry(db, window="all", *, overview_activity=False, compare=False):
         if overview_activity and len(events) < 60:
             events.append({key: value for key, value in item.items() if key != "data"} |
                           {"data": {key: data[key] for key in ("status", "code", "attempt", "approval_id") if key in data}})
-        if event not in {"execute", "delegate"}:
+        if event not in {"execute", "delegate", "batch"}:
             continue
         series = previous if compare and item["at"] < since else metrics
         series["decisions"][event + " · " + data.get("status", "unknown")] += 1
@@ -167,7 +170,9 @@ def server_for(firewall, port=0):
     diagnostic_lock = threading.Lock()
     agent_operations = {
         "/api/agent/execute": firewall.execute, "/api/agent/delegate": firewall.delegate,
+        "/api/agent/batch": firewall.batch,
         "/api/agent/cancel-approval": firewall.cancel_approval,
+        "/api/agent/approval-status": firewall.approval_status,
     }
 
     def operator_payload(body, fields):
@@ -212,6 +217,27 @@ def server_for(firewall, port=0):
             except (OSError, ValueError):
                 return False
             return hmac.compare_digest(supplied[7:].encode(), expected.encode())
+
+        def reject_post(self, message):
+            # Closing a socket with an unread request body can reset the response on Windows.
+            timeout = self.connection.gettimeout()
+            deadline = time.monotonic() + 0.2
+            try:
+                remaining = int(self.headers.get("Content-Length", "0"))
+                while 0 < remaining <= BODY_LIMIT:
+                    allowance = deadline - time.monotonic()
+                    if allowance <= 0:
+                        break
+                    self.connection.settimeout(allowance)
+                    chunk = self.rfile.read1(min(remaining, 8192))
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+            except (OSError, ValueError):
+                pass
+            finally:
+                self.connection.settimeout(timeout)
+            self.reply({"error": message}, 403)
 
         def do_GET(self):
             url = urlsplit(self.path)
@@ -261,10 +287,20 @@ def server_for(firewall, port=0):
                                 result = recent_plans(db, limit, now_ms())
                             elif path == "/api/recovery/plan":
                                 result = inspect_plan(db, query["plan_id"][0], now_ms())
+                            elif path == "/api/workflow/templates":
+                                result = {"templates": active_templates(db), "roles": sorted(firewall.roles),
+                                          "max_ttl_ms": firewall.max_ttl}
                             elif path == "/api/permission-controls":
                                 timestamp = now_ms()
                                 result = {"identity_suspensions": controls(db, "identity_suspension", timestamp)["active"],
-                                          "step_up_rules": controls(db, "step_up_rule", timestamp)["active"]}
+                                          "identity_restrictions": controls(db, "identity_restriction", timestamp)["active"],
+                                          "step_up_rules": controls(db, "step_up_rule", timestamp)["active"],
+                                          "roles": sorted(firewall.roles),
+                                          "identity_choices": [dict(row) for row in db.execute(
+                                              "SELECT id,agent,workflow,json_extract(claims,'$.role') AS role FROM identities "
+                                              "WHERE revoked IS NULL AND json_extract(claims,'$.exp')>? ORDER BY rowid DESC LIMIT 200",
+                                              (timestamp,),
+                                          )]}
                             elif path == "/api/records":
                                 limit = positive_int(int(query.get("limit", ["30"])[0]), "page size", 200)
                                 after = record_name(query["after"][0]) if "after" in query else ""
@@ -323,10 +359,10 @@ def server_for(firewall, port=0):
             agent = agent_operations.get(path)
             header = self.headers.get("Authorization", "")
             if not self.host_allowed() or (origin and origin != "http://" + self.headers["Host"]):
-                self.reply({"error": "Dashboard authorization required."}, 403)
+                self.reject_post("Dashboard authorization required.")
                 return
             if (agent and not header.startswith("Bearer ")) or (not agent and not self.authorized()):
-                self.reply({"error": "Authorization required."}, 403)
+                self.reject_post("Authorization required.")
                 return
             if self.headers.get_content_type() != "application/json":
                 self.reply({"error": "Expected a JSON body."}, 415)
@@ -352,12 +388,37 @@ def server_for(firewall, port=0):
                     self.reply(result, status)
                     return
                 if path == "/api/approval":
-                    action = operator_payload(body, {"id", "decision"})
-                    result = firewall.decide_approval(action["id"], action["decision"], action["operator"])
+                    timing = set(body) & {"delay_ms", "execution_window_ms"}
+                    action = operator_payload(body, {"id", "decision"} | timing)
+                    result = firewall.decide_approval(action["id"], action["decision"], action["operator"],
+                                                      **{key: action[key] for key in timing})
                 elif path == "/api/approval/withdraw":
                     result = firewall.withdraw_approval(**operator_payload(body, {"approval_id", "reason"}))
                 elif path == "/api/approval/dismiss":
                     result = firewall.dismiss_approval(**operator_payload(body, {"approval_id", "reason"}))
+                elif path == "/api/approval/dismiss-bulk":
+                    result = firewall.dismiss_approvals(**operator_payload(body, {"approval_ids", "reason"}))
+                elif path == "/api/workflow/templates/save":
+                    fields = {"template_id", "expected_revision", "profile"}
+                    result = firewall.save_workflow_template(**operator_payload(body, fields))
+                elif path == "/api/workflow/templates/archive":
+                    result = firewall.archive_workflow_template(**operator_payload(body, {"template_id", "expected_revision"}))
+                elif path == "/api/workflow/start":
+                    fields = set(body) - {"operator"}
+                    if fields - {"identity_policy"} not in ({"request_id", "profile"}, {"request_id", "template_id", "revision"}):
+                        raise ValueError("Invalid workflow launch.")
+                    result = firewall.launch_workflow(**operator_payload(body, fields))
+                elif path == "/api/identity/cleanup":
+                    result = firewall.cleanup_identity_state(**operator_payload(body, set()))
+                elif path == "/api/policy/replay":
+                    if set(body) != {"candidate", "limit"}:
+                        raise ValueError("Invalid replay selection.")
+                    with firewall.state.transaction(check_audit=False) as db:
+                        audit = firewall.state.inspect_audit(db)
+                        if not audit["valid"]:
+                            self.reply(audit, 409)
+                            return
+                        result = compare_audit_policy(db, body["candidate"], positive_int(body["limit"], "limit", 200))
                 elif path == "/api/record/restore":
                     fields = {"target", "revision", "expected_revision", "confirmation", "reason"}
                     result = firewall.restore_record(**operator_payload(body, fields))
@@ -375,6 +436,13 @@ def server_for(firewall, port=0):
                     if not {"identity_id", "reason"} <= fields <= {"identity_id", "reason", "duration_minutes"}:
                         raise ValueError("Invalid identity suspension.")
                     result = firewall.suspend_identity(**operator_payload(body, fields))
+                elif path == "/api/permissions/restrict":
+                    fields = set(body) - {"operator"}
+                    if not {"identity_id", "reason"} <= fields <= {
+                        "identity_id", "reason", "target", "verb", "subtree", "operation", "duration_minutes"
+                    }:
+                        raise ValueError("Invalid identity restriction.")
+                    result = firewall.restrict_identity(**operator_payload(body, fields))
                 elif path == "/api/permissions/step-up":
                     fields = set(body) - {"operator"}
                     if not {"target", "reason"} <= fields <= {
@@ -404,7 +472,7 @@ def server_for(firewall, port=0):
                         result = verify_workflow_evidence(firewall.state, db, body)
                 elif path == "/api/policy/preview":
                     fields = {"workflow", "run", "identity_id", "target", "verb", "params", "intent"}
-                    if set(body) not in (fields, fields | {"untrusted"}):
+                    if not fields <= set(body) <= fields | {"untrusted", "runtime"}:
                         raise ValueError("Invalid policy preview request.")
                     result = firewall.preview(**body)
                 elif path == "/api/identity/revoke":

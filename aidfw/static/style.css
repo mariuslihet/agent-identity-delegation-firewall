@@ -122,7 +122,7 @@ td pre { max-width: 52vw }
 .scope-list li { padding: .28rem 0; overflow-wrap: anywhere }
 .scope-list code, .code { font: .78rem "Cascadia Mono", Consolas, monospace }
 .queue { display: grid }
-.approval { padding: .85rem 17px; border-top: 1px solid #e7edf5; overflow-wrap: anywhere }
+.approval, .permission-control { padding: .85rem 17px; border-top: 1px solid #e7edf5; overflow-wrap: anywhere }
 .approval-head { display: flex; justify-content: space-between; align-items: start; flex-wrap: wrap; gap: .45rem }
 .approval small { color: var(--muted); display: block }
 .approval .toolbar { margin-top: .5rem }

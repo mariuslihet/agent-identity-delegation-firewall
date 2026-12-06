@@ -20,7 +20,13 @@ def version_at(db, target, checkpoint):
                  AND json_extract(receipt.entry,'$.data.status')='applied'
                  AND json_extract(receipt.entry,'$.data.plan_id')=json_extract(version.entry,'$.data.plan_id')
              ))
-           ORDER BY version.seq DESC LIMIT 1""", (checkpoint, target, checkpoint),
+             AND (json_extract(version.entry,'$.data.batch_id') IS NULL OR EXISTS (
+               SELECT 1 FROM audit receipt WHERE receipt.seq>version.seq AND receipt.seq<=?
+                 AND json_extract(receipt.entry,'$.event')='batch'
+                 AND json_extract(receipt.entry,'$.data.status')='allowed'
+                 AND json_extract(receipt.entry,'$.data.batch_id')=json_extract(version.entry,'$.data.batch_id')
+             ))
+           ORDER BY version.seq DESC LIMIT 1""", (checkpoint, target, checkpoint, checkpoint),
     ).fetchone()
     if row is None:
         raise Refusal("RECOVERY_SOURCE_MISSING", "The record has no saved version at the selected checkpoint.",
